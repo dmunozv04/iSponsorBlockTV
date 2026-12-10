@@ -36,7 +36,10 @@ REPORT_SKIPPED_SEGMENTS_PROMPT = (
 )
 MUTE_ADS_PROMPT = "Do you want to mute native YouTube ads automatically? (y/N) "
 SKIP_ADS_PROMPT = "Do you want to skip native YouTube ads automatically? (y/N) "
-AUTOPLAY_PROMPT = "Force autoplay on for all linked devices, overriding the TV's setting? (Y/n) "
+AUTOPLAY_PROMPT = (
+    "Ask linked devices to keep autoplay on?"
+    " Some TVs ignore this and use their own setting. (Y/n) "
+)
 ENTER_SPONSORBLOCK_API_PROMPT = f"Enter SponsorBlock API URL (default: {SponsorBlock_api}): "
 
 

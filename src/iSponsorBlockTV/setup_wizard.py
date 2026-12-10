@@ -1023,8 +1023,9 @@ class AutoPlayManager(Vertical):
         yield Label("Autoplay", classes="title")
         yield Label(
             (
-                "iSponsorBlockTV forces this autoplay setting on every linked"
-                " device, overriding the TV's own setting"
+                "iSponsorBlockTV asks every linked device to use this autoplay setting."
+                " Some TVs ignore the request and keep their own; on those, change"
+                " Autoplay in the TV's YouTube settings"
             ),
             classes="subtitle",
             id="autoplay-subtitle",
@@ -1033,7 +1034,7 @@ class AutoPlayManager(Vertical):
             yield Checkbox(
                 value=self.config.auto_play,
                 id="autoplay-switch",
-                label="Force autoplay on (untick to force it off)",
+                label="Autoplay on (untick to ask devices to turn it off)",
             )
 
     @on(Checkbox.Changed, "#autoplay-switch")
