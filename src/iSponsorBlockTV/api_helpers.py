@@ -1,9 +1,10 @@
 import html
+import logging
 from hashlib import sha256
 from asyncio import FIRST_COMPLETED, Task, create_task, wait
 from typing import AsyncIterator, Collection, TypeVar
 
-from aiohttp import ClientSession
+from aiohttp import ClientError, ClientSession
 from cache import AsyncLRU
 from pyytlounge.wrapper import api_base
 
@@ -12,6 +13,8 @@ from .conditional_ttl_cache import AsyncConditionalTTL
 
 
 _T = TypeVar("_T")
+
+logger = logging.getLogger(__name__)
 
 
 def list_to_tuple(function):
@@ -194,68 +197,47 @@ class ApiHelper:
         }
         headers = {"Accept": "application/json"}
         url = self.sponsorblock_api_url + "skipSegments/" + vid_id_hashed
-        async with self.web_session.get(url, headers=headers, params=params) as response:
-            response_json = await response.json()
-        if response.status != 200:
-            response_text = await response.text()
-            print(
-                f"Error getting segments for video {vid_id}, hashed as {vid_id_hashed}."
-                f" Code: {response.status} - {response_text}"
-            )
-            return [], True
+        try:
+            async with self.web_session.get(url, headers=headers, params=params) as response:
+                if response.status != 200:
+                    # Let the TTL expire so the request is retried later instead of
+                    # caching an error (or an empty result) forever.
+                    return [], False
+                response_json = await response.json()
+        except (ClientError, TimeoutError, ValueError):
+            return [], False
         for i in response_json:
             if str(i["videoID"]) == str(vid_id):
-                response_json = i
-                break
-        return self.process_segments(response_json, self.minimum_skip_length)
+                return self.process_segments(i, self.minimum_skip_length)
+        logger.debug("No segments returned for video %s (hash prefix %s)", vid_id, vid_id_hashed)
+        return [], False
 
     @staticmethod
     def process_segments(response, minimum_skip_length):
         segments = []
         ignore_ttl = True
         try:
-            response_segments = response["segments"]
-            # sort by end
-            response_segments.sort(key=lambda x: x["segment"][1])
-            # extend ends of overlapping segments to make one big segment
-            for i in response_segments:
-                for j in response_segments:
-                    if j["segment"][0] <= i["segment"][1] <= j["segment"][1]:
-                        i["segment"][1] = j["segment"][1]
+            response_segments = sorted(
+                response["segments"],
+                key=lambda segment: (segment["segment"][0], segment["segment"][1]),
+            )
+            # Merge overlapping segments and segments less than a second apart,
+            # combining their UUIDs so the skip is only reported once.
+            merged = []  # [start, end, [UUIDs]]
+            for segment in response_segments:
+                start, end = segment["segment"]
+                ignore_ttl = ignore_ttl and segment.get("locked", 0) == 1
+                if merged and start - merged[-1][1] < 1:
+                    merged[-1][1] = max(merged[-1][1], end)
+                    merged[-1][2].append(segment["UUID"])
+                else:
+                    merged.append([start, end, [segment["UUID"]]])
 
-            # sort by start
-            response_segments.sort(key=lambda x: x["segment"][0])
-            # extend starts of overlapping segments to make one big segment
-            for i in reversed(response_segments):
-                for j in reversed(response_segments):
-                    if j["segment"][0] <= i["segment"][0] <= j["segment"][1]:
-                        i["segment"][0] = j["segment"][0]
-
-            for i in response_segments:
-                ignore_ttl = (
-                    ignore_ttl and i["locked"] == 1
-                )  # If all segments are locked, ignore ttl
-                segment = i["segment"]
-                UUID = i["UUID"]
-                segment_dict = {"start": segment[0], "end": segment[1], "UUID": [UUID]}
-                try:
-                    # Get segment before to check if they are too close to each other
-                    segment_before_end = segments[-1]["end"]
-                    segment_before_start = segments[-1]["start"]
-                    segment_before_UUID = segments[-1]["UUID"]
-
-                except IndexError:
-                    segment_before_end = -10
-                if (
-                    segment_dict["start"] - segment_before_end < 1
-                ):  # Less than 1 second apart, combine them and skip them together
-                    segment_dict["start"] = segment_before_start
-                    segment_dict["UUID"].extend(segment_before_UUID)
-                    segments.pop()
-                # Only add segments greater than minimum skip length
-                if segment_dict["end"] - segment_dict["start"] > minimum_skip_length:
-                    segments.append(segment_dict)
-        except BaseException:
+            # Only keep segments longer than the configured minimum length.
+            for start, end, uuids in merged:
+                if end - start > minimum_skip_length:
+                    segments.append({"start": start, "end": end, "UUID": uuids})
+        except (KeyError, TypeError, ValueError):
             pass
         return segments, ignore_ttl
 
