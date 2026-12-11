@@ -25,17 +25,21 @@ class DeviceListener:
 
     # Ensures that we have a valid auth token
     async def refresh_auth_loop(self):
-        while True:
-            await asyncio.sleep(60 * 60 * 24)  # Refresh every 24 hours
+        while not self.cancelled:
             try:
+                await asyncio.sleep(60 * 60 * 24)  # Refresh every 24 hours
                 await self.lounge_controller.refresh_auth()
-            except BaseException:
-                pass
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                self.logger.exception("Failed to refresh auth")
 
     async def is_available(self):
         try:
             return await self.lounge_controller.is_available()
-        except BaseException:
+        except asyncio.CancelledError:
+            raise
+        except Exception:
             return False
 
     # Main subscription loop
@@ -46,23 +50,24 @@ class DeviceListener:
                 try:
                     self.logger.debug("Refreshing auth")
                     await lounge_controller.refresh_auth()
-                except BaseException:
+                except Exception:
+                    self.logger.debug("Failed to refresh auth, retrying", exc_info=True)
                     await asyncio.sleep(10)
             while not (await self.is_available()) and not self.cancelled:
                 self.logger.debug("Waiting for device to be available")
                 await asyncio.sleep(10)
             try:
                 await lounge_controller.connect()
-            except BaseException:
-                pass
+            except Exception:
+                self.logger.debug("Failed to connect, retrying", exc_info=True)
             while not lounge_controller.connected() and not self.cancelled:
                 # Doesn't connect to the device if it's a kids profile (it's broken)
                 self.logger.debug("Waiting for device to be connected")
                 await asyncio.sleep(10)
                 try:
                     await lounge_controller.connect()
-                except BaseException:
-                    pass
+                except Exception:
+                    self.logger.debug("Failed to connect, retrying", exc_info=True)
             self.logger.info(
                 "Connected to device %s (%s)", lounge_controller.screen_name, self.name
             )
@@ -75,17 +80,30 @@ class DeviceListener:
                         self.logger.debug(
                             "Lounge subscription ended; reopening it on the existing session"
                         )
-                except BaseException:
+                except asyncio.CancelledError:
+                    # The watchdog may cancel only the subscription; stay in the
+                    # loop so it can be reopened. Propagate real shutdowns.
+                    if self.cancelled:
+                        raise
+                    self.logger.debug("Subscription cancelled, reopening")
+                except Exception:
+                    self.logger.exception("Error in lounge subscription")
                     break
 
     # Method called on playback state change
     async def __call__(self, state):
         time_start = time.monotonic()
-        try:
+        if self.task and not self.task.done():
             self.task.cancel()
-        except BaseException:
-            pass
         self.task = asyncio.create_task(self.process_playstatus(state, time_start))
+        self.task.add_done_callback(self._log_task_result)
+
+    def _log_task_result(self, task: asyncio.Task):
+        if task.cancelled():
+            return
+        exception = task.exception()
+        if exception is not None:
+            self.logger.error("Error processing playback state", exc_info=exception)
 
     # Processes the playback state change
     async def process_playstatus(self, state, time_start):
@@ -104,16 +122,14 @@ class DeviceListener:
         for segment in segments:
             segment_start = segment["start"]
             segment_end = segment["end"]
-            is_within_start_range = (
-                position < 1 < segment_end and segment_start <= position < segment_end
-            )
+            is_within_start_range = segment_start <= position < segment_end
             is_beyond_current_position = segment_start > position
 
             if is_within_start_range or is_beyond_current_position:
                 next_segment = segment
                 start_next_segment = position if is_within_start_range else segment_start
                 break
-        if start_next_segment:
+        if start_next_segment is not None:
             time_to_next = (
                 (start_next_segment - position - (time.monotonic() - time_start))
                 / self.lounge_controller.playback_speed
@@ -124,26 +140,27 @@ class DeviceListener:
     async def skip(self, time_to, position, uuids):
         await asyncio.sleep(time_to)
         self.logger.info("Skipping segment: seeking to %s", position)
-        await asyncio.gather(
-            asyncio.create_task(self.lounge_controller.seek_to(position)),
-            asyncio.create_task(self.api_helper.mark_viewed_segments(uuids)),
+        results = await asyncio.gather(
+            self.lounge_controller.seek_to(position),
+            self.api_helper.mark_viewed_segments(uuids),
+            return_exceptions=True,
         )
+        for result in results:
+            if isinstance(result, Exception):
+                self.logger.warning("Error while skipping segment: %s", result)
 
     async def cancel(self):
         self.cancelled = True
         await self.lounge_controller.disconnect()
-        if self.task:
-            self.task.cancel()
-        if self.lounge_controller.subscribe_task_watchdog:
-            self.lounge_controller.subscribe_task_watchdog.cancel()
-        if self.lounge_controller.subscribe_task:
-            self.lounge_controller.subscribe_task.cancel()
-        await asyncio.gather(
+        pending = [
             self.task,
             self.lounge_controller.subscribe_task_watchdog,
             self.lounge_controller.subscribe_task,
-            return_exceptions=True,
-        )
+        ]
+        pending = [task for task in pending if task is not None]
+        for task in pending:
+            task.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
 
     async def initialize_web_session(self):
         await self.lounge_controller.change_web_session(self.web_session)
