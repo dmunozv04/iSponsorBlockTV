@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import math
 import time
 from signal import SIGINT, SIGTERM, signal
 from typing import Optional
@@ -11,6 +12,12 @@ from .debug_helpers import AiohttpTracer
 
 
 class DeviceListener:
+    # YouTube TV clients only honour one-second seek precision. If a seek lands
+    # inside the same segment again, retrying it forever traps playback, so
+    # space retries out and eventually give up on that segment.
+    SKIP_RETRY_COOLDOWN = 30.0
+    MAX_SKIP_ATTEMPTS = 3
+
     def __init__(self, api_helper, config, device, debug: bool, web_session):
         self.task: Optional[asyncio.Task] = None
         self.api_helper = api_helper
@@ -22,6 +29,10 @@ class DeviceListener:
         self.lounge_controller = ytlounge.YtLoungeApi(
             device.screen_id, config, api_helper, self.logger
         )
+        self._current_video_id = None
+        self._last_skip_key = None
+        self._last_skip_at = 0.0
+        self._skip_attempts = 0
 
     async def refresh_auth_loop(self):
         """Refresh the lounge authentication token daily until cancelled."""
@@ -109,8 +120,37 @@ class DeviceListener:
             self.task.cancel()
         self.task = asyncio.create_task(self.process_playstatus(state, time_start))
 
+    def _reset_skip_guard(self):
+        self._last_skip_key = None
+        self._last_skip_at = 0.0
+        self._skip_attempts = 0
+
+    def _may_retry_skip(self, key):
+        """Return whether the same segment may be sought to again.
+
+        YouTube TV only seeks with one-second precision, so a seek can land
+        inside the segment it was meant to leave. Without this guard every
+        playback event would retry the seek and playback would hang.
+        """
+        if key != self._last_skip_key:
+            return True
+        if self._skip_attempts >= self.MAX_SKIP_ATTEMPTS:
+            self.logger.debug("Giving up on segment after %d skip attempts", self._skip_attempts)
+            return False
+        elapsed = time.monotonic() - self._last_skip_at
+        if elapsed < self.SKIP_RETRY_COOLDOWN:
+            self.logger.debug(
+                "Skip already attempted %.1f seconds ago; waiting before retrying",
+                elapsed,
+            )
+            return False
+        return True
+
     # Processes the playback state change
     async def process_playstatus(self, state, time_start):
+        if state.videoId and state.videoId != self._current_video_id:
+            self._current_video_id = state.videoId
+            self._reset_skip_guard()
         segments = []
         if state.videoId:
             segments = await self.api_helper.get_segments(state.videoId)
@@ -138,11 +178,24 @@ class DeviceListener:
                 (start_next_segment - position - (time.monotonic() - time_start))
                 / self.lounge_controller.playback_speed
             ) - self.offset
-            await self.skip(time_to_next, next_segment["end"], next_segment["UUID"])
+            # Seek to the next whole second past the segment: TV clients only
+            # honour second precision, so a fractional end could be rounded
+            # back inside the segment.
+            target = math.ceil(next_segment["end"])
+            key = (tuple(next_segment["UUID"]), target)
+            if not self._may_retry_skip(key):
+                return
+            await self.skip(time_to_next, target, next_segment["UUID"])
 
     # Skips to the next segment (waits for the time to pass)
     async def skip(self, time_to, position, uuids):
         await asyncio.sleep(time_to)
+        key = (tuple(uuids), position)
+        if key != self._last_skip_key:
+            self._last_skip_key = key
+            self._skip_attempts = 0
+        self._skip_attempts += 1
+        self._last_skip_at = time.monotonic()
         self.logger.info("Skipping segment: seeking to %s", position)
         await asyncio.gather(
             self.lounge_controller.seek_to(position),
