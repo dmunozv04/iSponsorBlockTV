@@ -23,71 +23,84 @@ class DeviceListener:
             device.screen_id, config, api_helper, self.logger
         )
 
-    # Ensures that we have a valid auth token
     async def refresh_auth_loop(self):
+        """Refresh the lounge authentication token daily until cancelled."""
         while not self.cancelled:
             try:
                 await asyncio.sleep(60 * 60 * 24)  # Refresh every 24 hours
                 await self.lounge_controller.refresh_auth()
-            except asyncio.CancelledError:
-                raise
             except Exception:
                 pass
 
     async def is_available(self):
+        """Return whether the device is available, treating request errors as unavailable."""
         try:
             return await self.lounge_controller.is_available()
-        except asyncio.CancelledError:
-            raise
         except Exception:
             return False
 
-    # Main subscription loop
-    async def loop(self):
+    async def _ensure_linked(self):
+        """Refresh authentication until the lounge is linked."""
         lounge_controller = self.lounge_controller
-        while not self.cancelled:
-            while not lounge_controller.linked():
-                try:
-                    self.logger.debug("Refreshing auth")
-                    await lounge_controller.refresh_auth()
-                except Exception:
-                    self.logger.debug("Failed to refresh auth, retrying", exc_info=True)
-                    await asyncio.sleep(10)
-            while not (await self.is_available()) and not self.cancelled:
-                self.logger.debug("Waiting for device to be available")
+        while not lounge_controller.linked():
+            try:
+                self.logger.debug("Refreshing auth")
+                await lounge_controller.refresh_auth()
+            except Exception:
+                self.logger.debug("Failed to refresh auth, retrying", exc_info=True)
                 await asyncio.sleep(10)
+
+    async def _wait_until_available(self):
+        """Wait for the device to become available or the listener to be cancelled."""
+        while not (await self.is_available()) and not self.cancelled:
+            self.logger.debug("Waiting for device to be available")
+            await asyncio.sleep(10)
+
+    async def _ensure_connected(self):
+        """Connect to the lounge, retrying failures until connected or cancelled."""
+        lounge_controller = self.lounge_controller
+        try:
+            await lounge_controller.connect()
+        except Exception:
+            self.logger.debug("Failed to connect, retrying", exc_info=True)
+        while not lounge_controller.connected() and not self.cancelled:
+            # Doesn't connect to the device if it's a kids profile (it's broken)
+            self.logger.debug("Waiting for device to be connected")
+            await asyncio.sleep(10)
             try:
                 await lounge_controller.connect()
             except Exception:
                 self.logger.debug("Failed to connect, retrying", exc_info=True)
-            while not lounge_controller.connected() and not self.cancelled:
-                # Doesn't connect to the device if it's a kids profile (it's broken)
-                self.logger.debug("Waiting for device to be connected")
-                await asyncio.sleep(10)
-                try:
-                    await lounge_controller.connect()
-                except Exception:
-                    self.logger.debug("Failed to connect, retrying", exc_info=True)
-            self.logger.info(
-                "Connected to device %s (%s)", lounge_controller.screen_name, self.name
-            )
-            while lounge_controller.connected() and not self.cancelled:
-                try:
-                    self.logger.debug("Subscribing to lounge")
-                    sub = await lounge_controller.subscribe_monitored(self)
-                    await sub
-                    if lounge_controller.connected() and not self.cancelled:
-                        self.logger.debug(
-                            "Lounge subscription ended; reopening it on the existing session"
-                        )
-                except asyncio.CancelledError:
-                    # The watchdog may cancel only the subscription; stay in the
-                    # loop so it can be reopened. Propagate real shutdowns.
-                    if self.cancelled:
-                        raise
-                    self.logger.debug("Subscription cancelled, reopening")
-                except Exception:
-                    break
+        self.logger.info("Connected to device %s (%s)", lounge_controller.screen_name, self.name)
+
+    async def _run_subscription(self):
+        """Keep the lounge subscription open until an error, disconnect, or cancellation."""
+        lounge_controller = self.lounge_controller
+        while lounge_controller.connected() and not self.cancelled:
+            try:
+                self.logger.debug("Subscribing to lounge")
+                sub = await lounge_controller.subscribe_monitored(self)
+                await sub
+                if lounge_controller.connected() and not self.cancelled:
+                    self.logger.debug(
+                        "Lounge subscription ended; reopening it on the existing session"
+                    )
+            except asyncio.CancelledError:
+                # The watchdog may cancel only the subscription; stay in the
+                # loop so it can be reopened. Propagate real shutdowns.
+                if self.cancelled:
+                    raise
+                self.logger.debug("Subscription cancelled, reopening")
+            except Exception:
+                break
+
+    async def loop(self):
+        """Run the connection and subscription lifecycle until cancelled."""
+        while not self.cancelled:
+            await self._ensure_linked()
+            await self._wait_until_available()
+            await self._ensure_connected()
+            await self._run_subscription()
 
     # Method called on playback state change
     async def __call__(self, state):
