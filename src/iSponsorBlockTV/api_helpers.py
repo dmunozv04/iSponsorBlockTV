@@ -200,20 +200,11 @@ class ApiHelper:
         try:
             async with self.web_session.get(url, headers=headers, params=params) as response:
                 if response.status != 200:
-                    response_text = await response.text()
-                    logger.error(
-                        "Error getting segments for video %s, hashed as %s. Code: %s - %s",
-                        vid_id,
-                        vid_id_hashed,
-                        response.status,
-                        response_text,
-                    )
                     # Let the TTL expire so the request is retried later instead of
                     # caching an error (or an empty result) forever.
                     return [], False
                 response_json = await response.json()
-        except (ClientError, TimeoutError, ValueError) as exc:
-            logger.error("Error getting segments for video %s: %s", vid_id, exc)
+        except (ClientError, TimeoutError, ValueError):
             return [], False
         for i in response_json:
             if str(i["videoID"]) == str(vid_id):
@@ -247,7 +238,7 @@ class ApiHelper:
                 if end - start > minimum_skip_length:
                     segments.append({"start": start, "end": end, "UUID": uuids})
         except (KeyError, TypeError, ValueError):
-            logger.warning("Failed to parse segment response", exc_info=True)
+            pass
         return segments, ignore_ttl
 
     async def mark_viewed_segments(self, uuids):

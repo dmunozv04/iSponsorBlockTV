@@ -32,7 +32,7 @@ class DeviceListener:
             except asyncio.CancelledError:
                 raise
             except Exception:
-                self.logger.exception("Failed to refresh auth")
+                pass
 
     async def is_available(self):
         try:
@@ -87,7 +87,6 @@ class DeviceListener:
                         raise
                     self.logger.debug("Subscription cancelled, reopening")
                 except Exception:
-                    self.logger.exception("Error in lounge subscription")
                     break
 
     # Method called on playback state change
@@ -96,14 +95,6 @@ class DeviceListener:
         if self.task and not self.task.done():
             self.task.cancel()
         self.task = asyncio.create_task(self.process_playstatus(state, time_start))
-        self.task.add_done_callback(self._log_task_result)
-
-    def _log_task_result(self, task: asyncio.Task):
-        if task.cancelled():
-            return
-        exception = task.exception()
-        if exception is not None:
-            self.logger.error("Error processing playback state", exc_info=exception)
 
     # Processes the playback state change
     async def process_playstatus(self, state, time_start):
@@ -140,14 +131,11 @@ class DeviceListener:
     async def skip(self, time_to, position, uuids):
         await asyncio.sleep(time_to)
         self.logger.info("Skipping segment: seeking to %s", position)
-        results = await asyncio.gather(
+        await asyncio.gather(
             self.lounge_controller.seek_to(position),
             self.api_helper.mark_viewed_segments(uuids),
             return_exceptions=True,
         )
-        for result in results:
-            if isinstance(result, Exception):
-                self.logger.warning("Error while skipping segment: %s", result)
 
     async def cancel(self):
         self.cancelled = True
