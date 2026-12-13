@@ -70,6 +70,8 @@ class YtLoungeApi(pyytlounge.YtLoungeApi):
         self.last_event_time = 0
         # True once clearPlaylist was sent and no video has loaded since
         self.queue_cleared = False
+        # True from the screen leaving until a status shows it back
+        self.screen_left = False
         self.last_playback_event = None  # loop time of the last playing/paused/buffering state
         if config:
             self.mute_ads = config.mute_ads
@@ -220,8 +222,12 @@ class YtLoungeApi(pyytlounge.YtLoungeApi):
                         self._sid = None
                         self._gsession = None  # Force disconnect
                         return
-            if not any(device["type"] == "LOUNGE_SCREEN" for device in devices):
-                create_task(self.clear_queue("TV app not open"))
+            if any(device["type"] == "LOUNGE_SCREEN" for device in devices):
+                self.screen_left = False
+            else:
+                # The clear sent on disconnect fails (session dropped), so this one must not
+                # be held back by the recent-playback guard if the screen reported leaving
+                create_task(self.clear_queue("TV app not open", force=self.screen_left))
 
         elif event_type == "onSubtitlesTrackChanged":
             if self.shorts_disconnected:
@@ -234,6 +240,7 @@ class YtLoungeApi(pyytlounge.YtLoungeApi):
             if reason == "disconnectedByUserScreenInitiated":  # Short playing?
                 self.shorts_disconnected = True
             else:
+                self.screen_left = True
                 create_task(self.clear_queue("TV app closed", force=True))
         elif event_type == "onAutoplayModeChanged":
             create_task(self.set_auto_play_mode(self.auto_play))

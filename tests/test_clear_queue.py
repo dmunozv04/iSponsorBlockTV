@@ -59,6 +59,21 @@ class ClearQueueTest(unittest.IsolatedAsyncioTestCase):
         await self.send("loungeStatus", [{"devices": REMOTE_ONLY}])
         self.assertEqual(self.clears(), [])
 
+    async def test_close_right_after_playing_retries_on_status(self):
+        self.api._command = AsyncMock(side_effect=[False, True])
+        await self.send("onStateChange", [{"state": "1"}])
+        await self.send("loungeScreenDisconnected", [])
+        await self.send("loungeStatus", [{"devices": REMOTE_ONLY}])
+        self.assertEqual(len(self.clears()), 2)
+
+    async def test_screen_back_restores_playback_guard(self):
+        self.api._command = AsyncMock(return_value=False)
+        await self.send("loungeScreenDisconnected", [])
+        await self.send("loungeStatus", [{"devices": SCREEN}])
+        await self.send("onStateChange", [{"state": "1"}])
+        await self.send("loungeStatus", [{"devices": REMOTE_ONLY}])
+        self.assertEqual(len(self.clears()), 1)
+
     async def test_new_video_rearms_clear(self):
         await self.send("loungeScreenDisconnected", [])
         await self.send("nowPlaying", [{"videoId": "abc", "state": "3"}])
