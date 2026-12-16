@@ -68,6 +68,11 @@ class YtLoungeApi(pyytlounge.YtLoungeApi):
         self.shorts_disconnected = False
         self.auto_play = True
         self.last_event_time = 0
+        # True once clearPlaylist was sent and no video has loaded since
+        self.queue_cleared = False
+        # True from the screen leaving until a status shows it back
+        self.screen_left = False
+        self.last_playback_event = None  # loop time of the last playing/paused/buffering state
         if config:
             self.mute_ads = config.mute_ads
             self.skip_ads = config.skip_ads
@@ -152,12 +157,13 @@ class YtLoungeApi(pyytlounge.YtLoungeApi):
         # (that way we can get the segments)
         if event_type == "onStateChange":
             data = args[0]
-            # print(data)
+            self._note_playback(data)
             # Unmute when the video starts playing
             if self.mute_ads and data["state"] == "1":
                 create_task(self.mute(False, override=True))
         elif event_type == "nowPlaying":
             data = args[0]
+            self._note_playback(data)
             # Unmute when the video starts playing
             if self.mute_ads and data.get("state", "0") == "1":
                 self.logger.info("Ad has ended, unmuting")
@@ -216,6 +222,12 @@ class YtLoungeApi(pyytlounge.YtLoungeApi):
                         self._sid = None
                         self._gsession = None  # Force disconnect
                         return
+            if any(device["type"] == "LOUNGE_SCREEN" for device in devices):
+                self.screen_left = False
+            else:
+                # The clear sent on disconnect fails (session dropped), so this one must not
+                # be held back by the recent-playback guard if the screen reported leaving
+                create_task(self.clear_queue("TV app not open", force=self.screen_left))
 
         elif event_type == "onSubtitlesTrackChanged":
             if self.shorts_disconnected:
@@ -224,10 +236,12 @@ class YtLoungeApi(pyytlounge.YtLoungeApi):
                 self.shorts_disconnected = False
                 create_task(self.play_video(video_id_saved))
         elif event_type == "loungeScreenDisconnected":
-            if args:  # Sometimes it's empty
-                data = args[0]
-                if data["reason"] == "disconnectedByUserScreenInitiated":  # Short playing?
-                    self.shorts_disconnected = True
+            reason = args[0].get("reason") if args else None  # Sometimes it's empty
+            if reason == "disconnectedByUserScreenInitiated":  # Short playing?
+                self.shorts_disconnected = True
+            else:
+                self.screen_left = True
+                create_task(self.clear_queue("TV app closed", force=True))
         elif event_type == "onAutoplayModeChanged":
             create_task(self.set_auto_play_mode(self.auto_play))
 
@@ -238,6 +252,30 @@ class YtLoungeApi(pyytlounge.YtLoungeApi):
         await super()._process_event(event_type, args)
 
     # Set the volume to a specific value (0-100)
+    def _note_playback(self, data: dict) -> None:
+        if data.get("state") in ("1", "2", "3"):
+            self.last_playback_event = asyncio.get_running_loop().time()
+        if data.get("videoId"):
+            self.queue_cleared = False
+
+    # Empty the TV's queue so reopening the YouTube app doesn't replay the last video.
+    # force skips the recent-playback guard (used when the screen itself reported leaving).
+    async def clear_queue(self, reason: str, force: bool = False) -> None:
+        if self.queue_cleared:
+            return
+        if not force and self.last_playback_event is not None:
+            if asyncio.get_running_loop().time() - self.last_playback_event < 120:
+                return
+        self.queue_cleared = True
+        self.logger.info(f"Clearing TV queue ({reason})")
+        ok = False
+        try:
+            ok = await self._command("clearPlaylist")
+        except Exception as e:
+            self.logger.debug(f"clearPlaylist failed: {e}")
+        if not ok:
+            self.queue_cleared = False
+
     async def set_volume(self, volume: int) -> None:
         await self._command("setVolume", {"volume": volume})
 
