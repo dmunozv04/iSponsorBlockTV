@@ -1,7 +1,10 @@
 import asyncio
 import hashlib
 import json
+import os
+import random
 import sys
+import time
 from typing import Any, List
 
 import pyytlounge
@@ -16,6 +19,14 @@ from uuid import uuid4
 from .constants import youtube_client_blacklist
 
 create_task = asyncio.create_task
+
+# Seconds to wait before pressing Skip Ad (picked at random each time)
+SKIP_DELAY_MIN = float(os.getenv("SKIP_DELAY_MIN", "1.5"))
+SKIP_DELAY_MAX = float(os.getenv("SKIP_DELAY_MAX", "7.0"))
+# Seconds before the expected end of an ad to send the unmute (0 disables this)
+UNMUTE_LEAD = float(os.getenv("UNMUTE_LEAD", "0.4"))
+# Identical mute commands inside this window are dropped
+MUTE_REPEAT_WINDOW = 2.0
 
 
 class PlaybackState:
@@ -73,6 +84,13 @@ class YtLoungeApi(pyytlounge.YtLoungeApi):
             self.skip_ads = config.skip_ads
             self.auto_play = config.auto_play
         self._command_mutex = asyncio.Lock()
+        self._skip_task = None
+        self._mute_lock = asyncio.Lock()
+        self._mute_want = None
+        self._mute_sent = 0.0
+        self._unmute_task = None
+        self._ad_duration = 0.0
+        self._hold_unmuted_until = 0.0
 
     async def _handle_playback_state_event(self, event: PlaybackStateEvent) -> None:
         self._playback_state.currentTime = event.current_time
@@ -155,29 +173,33 @@ class YtLoungeApi(pyytlounge.YtLoungeApi):
             # print(data)
             # Unmute when the video starts playing
             if self.mute_ads and data["state"] == "1":
-                create_task(self.mute(False, override=True))
+                self._set_ad_mute(False)
         elif event_type == "nowPlaying":
             data = args[0]
             # Unmute when the video starts playing
             if self.mute_ads and data.get("state", "0") == "1":
                 self.logger.info("Ad has ended, unmuting")
-                create_task(self.mute(False, override=True))
+                self._set_ad_mute(False)
         elif event_type == "onAdStateChange":
             data = args[0]
+            self._schedule_unmute(data)
             if (data["adState"] in {"0", "1082"}) and data[
                 "currentTime"
             ] != "0":  # Ad is not playing, or has just been skipped (1082)
+                self._cancel_skip()
+                self._cancel_unmute()
                 self.logger.info("Ad has ended, unmuting")
-                create_task(self.mute(False, override=True))
+                self._set_ad_mute(False)
             elif (
                 self.skip_ads and data["isSkipEnabled"] == "true"
             ):  # YouTube uses strings for booleans
-                self.logger.info("Ad can be skipped, skipping")
-                create_task(self.skip_ad())
-                create_task(self.mute(False, override=True))
+                self.logger.info("Ad can be skipped, skipping shortly")
+                if self.mute_ads:  # Keep the ad silent while waiting to skip
+                    self._mute_for_ad()
+                self._schedule_skip()
             elif self.mute_ads:  # Seen multiple other adStates, assuming they are all ads
                 self.logger.info("Ad has started, muting")
-                create_task(self.mute(True, override=True))
+                self._mute_for_ad()
         # Manages volume, useful since YouTube wants to know the volume
         # when unmuting (even if they already have it)
         elif event_type == "onVolumeChanged":
@@ -191,6 +213,10 @@ class YtLoungeApi(pyytlounge.YtLoungeApi):
         # #Used to know if an ad is skippable or not
         elif event_type == "adPlaying":
             data = args[0]
+            self._ad_duration = float(data.get("duration") or 0)
+            if float(data.get("currentTime") or 0) < 1:  # A new ad has started
+                self._hold_unmuted_until = 0.0
+            self._schedule_unmute(data)
             # Gets segments for the next video (after the ad) before it starts playing
             if vid_id := data["contentVideoId"]:
                 self.logger.info(f"Getting segments for next video: {vid_id}")
@@ -199,12 +225,13 @@ class YtLoungeApi(pyytlounge.YtLoungeApi):
             if (
                 self.skip_ads and data["isSkipEnabled"] == "true"
             ):  # YouTube uses strings for booleans
-                self.logger.info("Ad can be skipped, skipping")
-                create_task(self.skip_ad())
-                create_task(self.mute(False, override=True))
+                self.logger.info("Ad can be skipped, skipping shortly")
+                if self.mute_ads:  # Keep the ad silent while waiting to skip
+                    self._mute_for_ad()
+                self._schedule_skip()
             elif self.mute_ads:  # Seen multiple other adStates, assuming they are all ads
                 self.logger.info("Ad has started, muting")
-                create_task(self.mute(True, override=True))
+                self._mute_for_ad()
 
         elif event_type == "loungeStatus":
             data = args[0]
@@ -236,6 +263,65 @@ class YtLoungeApi(pyytlounge.YtLoungeApi):
             self.playback_speed = float(data.get("playbackSpeed", "1"))
 
         await super()._process_event(event_type, args)
+
+    def _schedule_skip(self) -> None:
+        # Several events arrive per ad, so only keep one pending skip
+        if self._skip_task is None or self._skip_task.done():
+            self._skip_task = create_task(self._delayed_skip())
+
+    def _cancel_skip(self) -> None:
+        if self._skip_task and not self._skip_task.done():
+            self._skip_task.cancel()
+
+    async def _delayed_skip(self) -> None:
+        await asyncio.sleep(random.uniform(SKIP_DELAY_MIN, SKIP_DELAY_MAX))
+        self._cancel_unmute()
+        if self.mute_ads:  # Unmute first so the video's opening is not clipped
+            # Stops a late event for this ad from muting again before the skip lands
+            self._hold_unmuted_until = time.monotonic() + 2
+            self._set_ad_mute(False)
+            await asyncio.sleep(0)
+        await self.skip_ad()
+
+    def _set_ad_mute(self, want: bool) -> None:
+        now = time.monotonic()
+        if want == self._mute_want and now - self._mute_sent < MUTE_REPEAT_WINDOW:
+            return
+        self._mute_want = want
+        self._mute_sent = now
+        create_task(self._apply_mute(want))
+
+    async def _apply_mute(self, want: bool) -> None:
+        async with self._mute_lock:
+            if want != self._mute_want:  # A newer request has replaced this one
+                return
+            try:
+                await self.mute(want, override=True)
+            except Exception:
+                self._mute_want = None  # Let the next event try again
+                raise
+
+    def _mute_for_ad(self) -> None:
+        if time.monotonic() >= self._hold_unmuted_until:
+            self._set_ad_mute(True)
+
+    def _cancel_unmute(self) -> None:
+        if self._unmute_task and not self._unmute_task.done():
+            self._unmute_task.cancel()
+
+    def _schedule_unmute(self, data: Dict[str, Any]) -> None:
+        # Re-timed on every ad event, so pausing the ad stops the timer
+        self._cancel_unmute()
+        if not self.mute_ads or UNMUTE_LEAD <= 0 or data.get("adState") != "1":
+            return
+        left = self._ad_duration - float(data.get("currentTime") or 0)
+        if self._ad_duration > 0 and left > UNMUTE_LEAD:
+            self._unmute_task = create_task(self._unmute_at_end(left - UNMUTE_LEAD))
+
+    async def _unmute_at_end(self, delay: float) -> None:
+        await asyncio.sleep(delay)
+        self._hold_unmuted_until = time.monotonic() + UNMUTE_LEAD + 1
+        self._set_ad_mute(False)
 
     # Set the volume to a specific value (0-100)
     async def set_volume(self, volume: int) -> None:

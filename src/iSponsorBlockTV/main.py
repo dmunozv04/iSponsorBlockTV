@@ -166,7 +166,7 @@ async def main_async(config, debug, http_tracing):
     if debug:
         loop.set_debug(True)
 
-    tcp_connector = aiohttp.TCPConnector(ttl_dns_cache=300)
+    tcp_connector = aiohttp.TCPConnector(ttl_dns_cache=300, keepalive_timeout=180)
 
     # Configure session with tracing if enabled
     if http_tracing:
