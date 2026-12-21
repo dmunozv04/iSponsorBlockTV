@@ -36,6 +36,9 @@ REPORT_SKIPPED_SEGMENTS_PROMPT = (
 )
 MUTE_ADS_PROMPT = "Do you want to mute native YouTube ads automatically? (y/N) "
 SKIP_ADS_PROMPT = "Do you want to skip native YouTube ads automatically? (y/N) "
+DISMISS_SHOPPING_OVERLAYS_PROMPT = (
+    "Do you want to automatically dismiss YouTube Shopping QR overlays? (y/N) "
+)
 AUTOPLAY_PROMPT = "Do you want to enable autoplay? (Y/n) "
 ENTER_SPONSORBLOCK_API_PROMPT = f"Enter SponsorBlock API URL (default: {SponsorBlock_api}): "
 
@@ -205,6 +208,9 @@ def main(config, debug: bool) -> None:
 
     choice = get_yn_input(SKIP_ADS_PROMPT)
     config.skip_ads = choice == "y"
+
+    choice = get_yn_input(DISMISS_SHOPPING_OVERLAYS_PROMPT)
+    config.dismiss_shopping_overlays = choice == "y"
 
     choice = get_yn_input(AUTOPLAY_PROMPT)
     config.auto_play = choice != "n"
