@@ -373,6 +373,10 @@ AddChannel{
     height: auto;
 }
 
+#dismiss-shopping-switch{
+    margin: 1;
+}
+
 /* Migrate screen */
 MigrationScreen {
     align: center middle;

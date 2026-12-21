@@ -9,7 +9,12 @@ iSponsorBlockTV is a self-hosted application that connects to your YouTube for T
 app (see compatibility below) and automatically skips segments (like Sponsors
 or intros) in YouTube videos using the [SponsorBlock](https://sponsor.ajay.app/)
 API. It can also auto mute and press the "Skip Ad" button the moment it becomes
-available on YouTube ads.
+available on YouTube ads. On TV clients that expose YouTube's timed Shopping
+metadata it can also automatically dismiss YouTube Shopping QR-code overlays
+by sending the remote's Down + OK buttons when the player's Shopping card
+appears (opt-in: `dismiss_shopping_overlays`). It sends the keys once per
+video, so it can interfere with manual remote navigation while a card is
+scheduled.
 
 ## Installation
 

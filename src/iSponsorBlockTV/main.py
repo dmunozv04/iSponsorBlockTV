@@ -5,9 +5,15 @@ from signal import SIGINT, SIGTERM, signal
 from typing import Optional
 
 import aiohttp
+from pyytlounge.models import DpadCommand
 
 from . import api_helpers, ytlounge
 from .debug_helpers import AiohttpTracer
+from .shopping_overlays import (
+    DEFAULT_KEY_GAP_SECONDS,
+    select_next_overlay,
+    shopping_dismiss_delay,
+)
 
 
 class DeviceListener:
@@ -19,6 +25,12 @@ class DeviceListener:
         self.cancelled = False
         self.logger = logging.getLogger(f"iSponsorBlockTV-{device.screen_id}")
         self.web_session = web_session
+        self.dismiss_shopping_overlays = bool(getattr(config, "dismiss_shopping_overlays", False))
+        self._last_video_id: Optional[str] = None
+        self._shopping_dismissed_video: Optional[str] = None
+        self._shopping_down_video: Optional[str] = None
+        self._shopping_key_video_id: Optional[str] = None
+        self._shopping_key_task: Optional[asyncio.Task] = None
         self.lounge_controller = ytlounge.YtLoungeApi(
             device.screen_id, config, api_helper, self.logger
         )
@@ -90,12 +102,132 @@ class DeviceListener:
     # Processes the playback state change
     async def process_playstatus(self, state, time_start):
         segments = []
+        if state.videoId != self._last_video_id:
+            self._last_video_id = state.videoId
+            self._shopping_dismissed_video = None
+            self._shopping_down_video = None
         if state.videoId:
             segments = await self.api_helper.get_segments(state.videoId)
         if state.state.value == 1:  # Playing
             self.logger.info("Playing video %s with %d segments", state.videoId, len(segments))
+            tasks = []
             if segments:  # If there are segments
-                await self.time_to_segment(segments, state.currentTime, time_start)
+                tasks.append(self.time_to_segment(segments, state.currentTime, time_start))
+            # The card's close action is DISMISS_ALL_SHOPPING_TIMELY_ACTIONS, so
+            # one confirmed dismissal per video is intentional. Sending keys at
+            # later cues when YouTube has already cleared them would hit other
+            # player controls.
+            if (
+                self.dismiss_shopping_overlays
+                and state.videoId
+                and state.videoId != self._shopping_dismissed_video
+                and state.videoId != self._shopping_down_video
+                and state.videoId != self._shopping_key_video_id
+            ):
+                tasks.append(
+                    self.dismiss_shopping_overlay_for_video(
+                        state.videoId, state.currentTime, time_start
+                    )
+                )
+            if tasks:
+                await asyncio.gather(*tasks)
+
+    async def dismiss_shopping_overlay_for_video(self, video_id, position, time_start):
+        """Fetch Shopping cues for a video and schedule its dismissal."""
+        try:
+            overlays = await self.api_helper.get_shopping_overlays(video_id)
+        except Exception:
+            self.logger.debug("Shopping overlay lookup failed for %s", video_id, exc_info=True)
+            return
+        if not overlays:
+            return
+        await self.dismiss_shopping_overlay(overlays, position, time_start, video_id)
+
+    async def dismiss_shopping_overlay(self, overlays, position, time_start, video_id):
+        """Wait for the selected Shopping cue and press Down/OK."""
+        playback_speed = self.lounge_controller.playback_speed
+        if playback_speed <= 0:
+            playback_speed = 1.0
+        elapsed = time.monotonic() - time_start
+        effective_position = position + elapsed * playback_speed
+        overlay = select_next_overlay(overlays, effective_position)
+        if overlay is None:
+            return
+        delay = shopping_dismiss_delay(
+            overlay,
+            position,
+            elapsed,
+            playback_speed,
+        )
+        if overlay.timeout_ms > 0:
+            key_position = effective_position + (delay + DEFAULT_KEY_GAP_SECONDS) * playback_speed
+            if key_position >= overlay.end_seconds:
+                self.logger.debug("Shopping overlay %r expires before dismissal", overlay.title)
+                return
+        self.logger.debug(
+            "Shopping overlay %r starts at %.3fs; dismissing in %.2fs",
+            overlay.title,
+            overlay.trigger_seconds,
+            delay,
+        )
+        await asyncio.sleep(delay)
+        if self.cancelled:
+            return
+        if getattr(self.lounge_controller, "ad_playing", False):
+            self.logger.debug("Shopping overlay dismissal skipped while ad is playing")
+            return
+        if self._last_video_id != video_id:
+            return
+        if overlay.timeout_ms > 0:
+            position_at_enter = (
+                position
+                + (time.monotonic() - time_start + DEFAULT_KEY_GAP_SECONDS) * playback_speed
+            )
+            if position_at_enter >= overlay.end_seconds:
+                self.logger.debug("Shopping overlay %r expired before dismissal", overlay.title)
+                return
+        self.logger.info("Dismissing YouTube Shopping overlay: %s", overlay.title or "shopping QR")
+        self._shopping_key_video_id = video_id
+        key_task = asyncio.create_task(self._dismiss_shopping_keys(video_id))
+        self._shopping_key_task = key_task
+        await asyncio.shield(key_task)
+
+    async def _dismiss_shopping_keys(self, video_id):
+        """Send Down then OK, guarding cancellation and ad state between keys."""
+        try:
+            try:
+                down_ok = await self.lounge_controller.send_dpad_command(DpadCommand.DOWN)
+            except Exception:
+                self.logger.warning(
+                    "Failed to send DOWN for YouTube Shopping overlay", exc_info=True
+                )
+                return
+            if down_ok is False:
+                self.logger.warning("Failed to send DOWN for YouTube Shopping overlay")
+                return
+            self._shopping_down_video = video_id
+            await asyncio.sleep(DEFAULT_KEY_GAP_SECONDS)
+            if self.cancelled:
+                return
+            if getattr(self.lounge_controller, "ad_playing", False):
+                self.logger.debug("Shopping overlay dismissal skipped while ad is playing")
+                return
+            if self._last_video_id != video_id:
+                return
+            try:
+                enter_ok = await self.lounge_controller.send_dpad_command(DpadCommand.ENTER)
+            except Exception:
+                self.logger.warning("Failed to dismiss YouTube Shopping overlay", exc_info=True)
+                return
+            if enter_ok is False:
+                self.logger.warning("Failed to send ENTER for YouTube Shopping overlay")
+                return
+            self._shopping_dismissed_video = video_id
+        finally:
+            if self._shopping_key_video_id == video_id:
+                self._shopping_key_video_id = None
+            if self._shopping_key_task is asyncio.current_task():
+                self._shopping_key_task = None
 
     # Finds the next segment to skip to and skips to it
     async def time_to_segment(self, segments, position, time_start):
@@ -134,14 +266,20 @@ class DeviceListener:
         await self.lounge_controller.disconnect()
         if self.task:
             self.task.cancel()
+        if self._shopping_key_task:
+            self._shopping_key_task.cancel()
         if self.lounge_controller.subscribe_task_watchdog:
             self.lounge_controller.subscribe_task_watchdog.cancel()
         if self.lounge_controller.subscribe_task:
             self.lounge_controller.subscribe_task.cancel()
-        await asyncio.gather(
+        pending = (
             self.task,
             self.lounge_controller.subscribe_task_watchdog,
             self.lounge_controller.subscribe_task,
+            self._shopping_key_task,
+        )
+        await asyncio.gather(
+            *(task for task in pending if task is not None),
             return_exceptions=True,
         )
 

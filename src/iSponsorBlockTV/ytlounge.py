@@ -67,6 +67,7 @@ class YtLoungeApi(pyytlounge.YtLoungeApi):
         self.logger = logger
         self.shorts_disconnected = False
         self.auto_play = True
+        self.ad_playing = False
         self.last_event_time = 0
         if config:
             self.mute_ads = config.mute_ads
@@ -116,6 +117,7 @@ class YtLoungeApi(pyytlounge.YtLoungeApi):
 
     # Subscribe to the lounge and start the watchdog
     async def subscribe_monitored(self, callback):
+        self.ad_playing = False
         self.callback = callback
         self._state_callback = callback
 
@@ -153,17 +155,22 @@ class YtLoungeApi(pyytlounge.YtLoungeApi):
         if event_type == "onStateChange":
             data = args[0]
             # print(data)
+            if data["state"] == "1":
+                self.ad_playing = False
             # Unmute when the video starts playing
             if self.mute_ads and data["state"] == "1":
                 create_task(self.mute(False, override=True))
         elif event_type == "nowPlaying":
             data = args[0]
             # Unmute when the video starts playing
-            if self.mute_ads and data.get("state", "0") == "1":
-                self.logger.info("Ad has ended, unmuting")
-                create_task(self.mute(False, override=True))
+            if data.get("state", "0") == "1":
+                self.ad_playing = False
+                if self.mute_ads:
+                    self.logger.info("Ad has ended, unmuting")
+                    create_task(self.mute(False, override=True))
         elif event_type == "onAdStateChange":
             data = args[0]
+            self.ad_playing = data["adState"] not in {"0", "1082"}
             if (data["adState"] in {"0", "1082"}) and data[
                 "currentTime"
             ] != "0":  # Ad is not playing, or has just been skipped (1082)
@@ -191,6 +198,7 @@ class YtLoungeApi(pyytlounge.YtLoungeApi):
         # #Used to know if an ad is skippable or not
         elif event_type == "adPlaying":
             data = args[0]
+            self.ad_playing = True
             # Gets segments for the next video (after the ad) before it starts playing
             if vid_id := data["contentVideoId"]:
                 self.logger.info(f"Getting segments for next video: {vid_id}")

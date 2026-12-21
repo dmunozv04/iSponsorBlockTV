@@ -1,17 +1,24 @@
 import html
+import logging
 from hashlib import sha256
 from asyncio import FIRST_COMPLETED, Task, create_task, wait
 from typing import AsyncIterator, Collection, TypeVar
 
-from aiohttp import ClientSession
+from aiohttp import ClientSession, ClientTimeout
 from cache import AsyncLRU
 from pyytlounge.wrapper import api_base
 
 from . import chromecast_client, constants, dial_client
 from .conditional_ttl_cache import AsyncConditionalTTL
+from .shopping_overlays import parse_shopping_overlays
 
 
 _T = TypeVar("_T")
+SHOPPING_OVERLAY_TIMEOUT = ClientTimeout(total=5)
+
+
+class _ShoppingOverlayLookupError(Exception):
+    """Raised so a failed overlay lookup is not cached as an empty result."""
 
 
 def list_to_tuple(function):
@@ -62,6 +69,7 @@ class ApiHelper:
         self.num_devices = len(config.devices)
         self.minimum_skip_length = config.minimum_skip_length
         self.sponsorblock_api_url = config.sponsorblock_api_url
+        self.logger = logging.getLogger(__name__)
 
     @staticmethod
     def _normalize_pairing_code(pairing_code):
@@ -208,6 +216,53 @@ class ApiHelper:
                 response_json = i
                 break
         return self.process_segments(response_json, self.minimum_skip_length)
+
+    @AsyncConditionalTTL(time_to_live=300, maxsize=100)
+    async def _get_shopping_overlays(self, vid_id):
+        """Fetch and parse Shopping cues, raising on failure so it is not cached."""
+        payload = {
+            "context": {
+                "client": {
+                    "clientName": "TVHTML5",
+                    "clientVersion": constants.Youtube_next_client_version,
+                    "hl": "en",
+                }
+            },
+            "videoId": vid_id,
+        }
+        async with self.web_session.post(
+            constants.Youtube_next_api,
+            json=payload,
+            headers={
+                "Accept": "application/json",
+                "User-Agent": constants.Youtube_next_user_agent,
+            },
+            timeout=SHOPPING_OVERLAY_TIMEOUT,
+        ) as response:
+            if response.status != 200:
+                self.logger.debug(
+                    "Shopping overlay lookup for %s returned HTTP %s",
+                    vid_id,
+                    response.status,
+                )
+                raise _ShoppingOverlayLookupError
+            data = await response.json(content_type=None)
+        return tuple(parse_shopping_overlays(data)), False
+
+    async def get_shopping_overlays(self, vid_id):
+        """Fetch YouTube Shopping QR cue ranges for a video.
+
+        The TVHTML5 ``next`` response carries the same player overlay data the
+        YouTube TV app uses to schedule ``TIMELY_ACTION_TYPE_SHOPPING`` QR
+        cards. No YouTube account or API key is required for this lookup.
+        Failed lookups raise inside the cache wrapper so they are retried on
+        the next playback event instead of being cached for five minutes.
+        """
+        try:
+            return await self._get_shopping_overlays(vid_id)
+        except Exception:
+            self.logger.debug("Shopping overlay lookup failed for %s", vid_id, exc_info=True)
+            return ()
 
     @staticmethod
     def process_segments(response, minimum_skip_length):

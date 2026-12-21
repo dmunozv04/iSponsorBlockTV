@@ -948,6 +948,39 @@ class AdSkipMuteManager(Vertical):
         self.config.skip_ads = event.checkbox.value
 
 
+class ShoppingOverlayManager(Vertical):
+    """Manager for auto-dismissing YouTube Shopping QR overlays."""
+
+    def __init__(self, config, **kwargs) -> None:
+        """Store the shared config."""
+        super().__init__(**kwargs)
+        self.config = config
+
+    def compose(self) -> ComposeResult:
+        """Render the Shopping QR overlay opt-in setting."""
+        yield Label("YouTube Shopping QR overlays", classes="title")
+        yield Label(
+            (
+                "When YouTube shows a timed Shopping QR card, iSponsorBlockTV sends"
+                " the remote's Down + OK keys to close it once per video. This uses"
+                " YouTube's TV metadata and may interfere with manual remote navigation"
+                " while a card is scheduled."
+            ),
+            classes="subtitle",
+            id="shopping-overlay-subtitle",
+        )
+        yield Checkbox(
+            value=self.config.dismiss_shopping_overlays,
+            id="dismiss-shopping-switch",
+            label="Dismiss Shopping QR overlays",
+        )
+
+    @on(Checkbox.Changed, "#dismiss-shopping-switch")
+    def changed_dismiss_shopping(self, event: Checkbox.Changed):
+        """Update the opt-in Shopping overlay setting."""
+        self.config.dismiss_shopping_overlays = event.checkbox.value
+
+
 class ChannelWhitelistManager(Vertical):
     """Manager for channel whitelist,
     allows adding/removing channels from the whitelist."""
@@ -1130,6 +1163,9 @@ class ISponsorBlockTVSetup(App):
             )
             yield AdSkipMuteManager(
                 config=self.config, id="ad-skip-mute-manager", classes="container"
+            )
+            yield ShoppingOverlayManager(
+                config=self.config, id="shopping-overlay-manager", classes="container"
             )
             yield ChannelWhitelistManager(
                 config=self.config, id="channel-whitelist-manager", classes="container"
