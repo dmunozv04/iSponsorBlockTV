@@ -2,7 +2,10 @@ import json
 import logging
 import os
 import sys
+import threading
 import time
+from contextlib import contextmanager
+from signal import SIGINT, SIGTERM, signal
 
 import rich_click as click
 from appdirs import user_data_dir
@@ -72,15 +75,14 @@ class Config:
             sys.exit()
         if not self.devices:
             print("No devices found, please add at least one device")
-            print("Exiting in 10 seconds...")
-            time.sleep(10)
-            sys.exit()
+            return False
         self.devices = [Device(i) for i in self.devices]
         if not self.apikey and self.channel_whitelist:
             raise ValueError("No youtube API key found and channel whitelist is not empty")
         if self.skip_categories is None:
             self.skip_categories = ["sponsor"]
             print("No categories found, using default: sponsor")
+        return True
 
     def __load(self):
         try:
@@ -215,12 +217,103 @@ def setup_cli_command(ctx):
     config_setup.main(config, ctx.obj["debug"])
 
 
+def _config_file_stat(config_file: str) -> tuple[int, int] | None:
+    try:
+        st = os.stat(config_file)
+    except OSError:
+        return None
+    return (st.st_mtime_ns, st.st_size)
+
+
+def _try_load_config(data_dir: str) -> tuple[Config | None, str | None, bool]:
+    """Attempt to load and validate Config from data_dir."""
+    try:
+        new_config = Config(data_dir)
+    except (json.JSONDecodeError, OSError, TypeError, IndexError) as err:
+        return None, f"Waiting for valid config file ({err})", False
+
+    if not new_config.devices:
+        return None, None, True
+
+    try:
+        if new_config.validate():
+            return new_config, None, True
+    except (ValueError, TypeError) as err:
+        return None, f"Invalid configuration: {err}", True
+
+    return None, None, True
+
+
+@contextmanager
+def _stop_signal_handlers(stop_event: threading.Event):
+    """Temporarily route SIGTERM and SIGINT to stop_event on the main thread."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    def _handle_stop(*_):
+        stop_event.set()
+
+    previous = []
+    try:
+        for sig in (SIGTERM, SIGINT):
+            previous.append((sig, signal(sig, _handle_stop)))
+        yield
+    finally:
+        for sig, handler in previous:
+            signal(sig, handler)
+
+
+def _wait_for_config(
+    config: Config,
+    poll_interval: float = 5.0,
+    stop_event: threading.Event | None = None,
+) -> Config | None:
+    """Wait until config_file contains a valid configuration with at least one device."""
+    stop_event = stop_event or threading.Event()
+    last_checked_stat = None
+    last_error = None
+
+    with _stop_signal_handlers(stop_event):
+        print(
+            f"Waiting for devices to be configured in {config.config_file} "
+            "(run with --setup or --setup-cli)...",
+            flush=True,
+        )
+
+        while not stop_event.wait(poll_interval):
+            current_stat = _config_file_stat(config.config_file)
+            if current_stat is None:
+                last_checked_stat = None
+                last_error = None
+                continue
+            if current_stat == last_checked_stat:
+                continue
+
+            new_config, err_msg, cache_stat = _try_load_config(config.data_dir)
+            if new_config is not None:
+                if stop_event.is_set():
+                    return None
+                print("Configuration loaded, starting...", flush=True)
+                return new_config
+
+            if err_msg and err_msg != last_error:
+                print(err_msg, flush=True)
+            last_error = err_msg
+            if cache_stat:
+                last_checked_stat = current_stat
+    return None
+
+
 @cli.command()
 @click.pass_context
 def start(ctx):
     """Start the main program"""
     config = Config(ctx.obj["data_dir"])
-    config.validate()
+    if not config.validate():
+        config = _wait_for_config(config)
+        if config is None:
+            return
     main.main(config, ctx.obj["debug"], ctx.obj["http_tracing"])
 
 
