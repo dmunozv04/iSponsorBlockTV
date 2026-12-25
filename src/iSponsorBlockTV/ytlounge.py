@@ -68,11 +68,23 @@ class YtLoungeApi(pyytlounge.YtLoungeApi):
         self.shorts_disconnected = False
         self.auto_play = True
         self.last_event_time = 0
+        self.up_next = None
         if config:
             self.mute_ads = config.mute_ads
             self.skip_ads = config.skip_ads
             self.auto_play = config.auto_play
         self._command_mutex = asyncio.Lock()
+
+    @property
+    def current_video_id(self) -> str:
+        return self._playback_state.videoId
+
+    @property
+    def duration(self) -> float:
+        return self._playback_state.duration or 0.0
+
+    def is_playing(self, video_id) -> bool:
+        return self.current_video_id == video_id and self._playback_state.state == State.Playing
 
     async def _handle_playback_state_event(self, event: PlaybackStateEvent) -> None:
         self._playback_state.currentTime = event.current_time
@@ -185,6 +197,7 @@ class YtLoungeApi(pyytlounge.YtLoungeApi):
         # Gets segments for the next video before it starts playing
         elif event_type == "autoplayUpNext":
             if len(args) > 0 and (vid_id := args[0]["videoId"]):  # if video id is not empty
+                self.up_next = vid_id
                 self.logger.info(f"Getting segments for next video: {vid_id}")
                 create_task(self.api_helper.get_segments(vid_id))
 

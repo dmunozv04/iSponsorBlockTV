@@ -1,0 +1,237 @@
+"""Run with: .venv/bin/python -m unittest discover tests"""
+
+import asyncio
+import json
+import tempfile
+import unittest
+from datetime import date
+from types import SimpleNamespace
+
+from pyytlounge.models import State
+
+from iSponsorBlockTV import youtube_label
+from iSponsorBlockTV.content_filter import ContentFilter, same_story
+from iSponsorBlockTV.main import DeviceListener
+from iSponsorBlockTV.youtube_label import VideoInfo
+
+CHANNELS = {c: "UC" + c * 22 for c in "abcdef"}
+
+
+def answer(title, channel, article=None):
+    panels = []
+    if article:
+        link = {"urlEndpoint": {"url": f"//support.google.com/youtube/answer/{article}?hl=pt"}}
+        panels = [{"x": {"howThisWasMadeSectionViewModel": {"bodyText": link}}}]
+    owner = {
+        "title": {
+            "runs": [
+                {
+                    "text": channel,
+                    "navigationEndpoint": {"browseEndpoint": {"browseId": CHANNELS[channel]}},
+                }
+            ]
+        }
+    }
+    contents = [
+        {"videoPrimaryInfoRenderer": {"title": {"runs": [{"text": title}]}}},
+        {"videoSecondaryInfoRenderer": {"owner": {"videoOwnerRenderer": owner}}},
+    ]
+    return {"contents": contents, "engagementPanels": panels}
+
+
+VIDEOS = {
+    "normal": answer("Vídeo comum", "a"),
+    "label": answer("Gatinho fofo", "b", 15447836),
+    "dubbed": answer("Dublado", "a", 15569972),
+    "camera": answer("Filmado", "a", 15446725),
+    "blocked": answer("Outro", "c"),
+    "title": answer("Frutas | AI ASMR", "d"),
+    "allowed": answer("Teste AI ASMR", "e"),
+    "listed": answer("Qualquer", "f"),
+    "broken": {},
+}
+
+
+class FakeLounge:
+    def __init__(self, reacts=True, up_next=None, duration=100.0):
+        self.current_video_id, self.reacts, self.up_next = "", reacts, up_next
+        self.duration, self.calls = duration, []
+
+    def is_playing(self, video_id):
+        return "pause" not in self.calls[-1:] and self.current_video_id == video_id
+
+    async def play_video(self, video_id):
+        self.calls.append(f"play {video_id}")
+        if self.reacts:
+            self.current_video_id = video_id
+
+    async def seek_to(self, position):
+        self.calls.append(f"seek {position:g}")
+        self.current_video_id = ""
+
+    async def pause(self):
+        self.calls.append("pause")
+
+
+class FilterTest(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.filter = ContentFilter(folder.name, None)
+        self.filter.aislist_file.write_text(CHANNELS["f"])
+        record = json.dumps({"ids": CHANNELS["c"] + ","})
+        (self.filter.blocked_dir / "canais_bloqueados.json").write_text(record)
+        self.filter.allowed_file.write_text(CHANNELS["e"])
+
+        async def info(video_id):
+            return youtube_label.parse_next(video_id, VIDEOS[video_id])
+
+        self.filter._info = info
+
+    async def test_decisions(self):
+        expected = {
+            "normal": "",
+            "label": "selo de IA do YouTube",
+            "dubbed": "",
+            "camera": "",
+            "blocked": "canal bloqueado por você",
+            "title": "título",
+            "allowed": "",
+            "listed": "canal na AiSList",
+        }
+        for video_id, reason in expected.items():
+            self.assertEqual((await self.filter.check(video_id)).reason, reason, video_id)
+        self.assertFalse((await self.filter.check("broken")).blocked)
+
+    async def play(self, video_id, **lounge):
+        device = DeviceListener.__new__(DeviceListener)
+        device.content_filter, device.name, device.recent_skips = self.filter, "TV", []
+        device.filter_task = device.filtered_video = device.left_video = device.task = None
+        device.logger = self.filter.logger
+        device.lounge_controller = FakeLounge(**lounge)
+        device.lounge_controller.current_video_id = video_id
+
+        async def still_playing(video, _):
+            await asyncio.sleep(0)
+            return device.lounge_controller.current_video_id == video
+
+        async def process(*_):
+            pass
+
+        device.still_playing, device.process_playstatus = still_playing, process
+        state = SimpleNamespace(videoId=video_id, state=State.Playing, currentTime=0)
+        await device(state)
+        await device(state)  # Repeated events must not check or skip twice
+        await device.filter_task
+        return device, state
+
+    async def test_skips(self):
+        async def feed(channel_id):
+            return "2020-01-01", ["allowed"], []
+
+        async def no_feed(channel_id):
+            return "2020-01-01", [], []
+
+        end = ["pause", "seek 99"]
+        cases = [
+            ("normal", {}, no_feed, []),
+            ("label", {"up_next": "normal"}, no_feed, ["pause", "play normal"]),
+            ("label", {"up_next": "blocked"}, feed, ["pause", "play allowed"]),
+            ("label", {}, no_feed, end),
+            ("label", {"reacts": False}, feed, ["pause", "play allowed", "seek 99"]),
+            ("label", {"duration": 0}, no_feed, ["pause"]),
+        ]
+        for video_id, lounge, source, calls in cases:
+            self.filter._feed = source
+            device, state = await self.play(video_id, **lounge)
+            self.assertEqual(device.lounge_controller.calls[: len(calls)], calls)
+        await device(state)  # The same blocked video is played again
+        await device.filter_task
+        self.assertGreaterEqual(device.lounge_controller.calls.count("pause"), 2)
+
+    async def test_suspicion(self):
+        today = date.today().isoformat()
+        cases = [
+            (725, "E se a sua avó sumisse?", today, "normal", True),
+            (725, "Rotina da manhã", today, "normal", False),
+            (725, "Rotina da manhã", "2015-01-01", "label", True),
+            (50_000, "Rotina da manhã", "2015-01-01", "label", True),
+            (5_000_000, "E se a sua avó sumisse?", today, "label", False),
+        ]
+        for number, (subs, title, created, recent, blocked) in enumerate(cases):
+
+            async def feed(channel_id):
+                return created, [recent] * 4, ["Rotina"] * 4
+
+            self.filter._feed = feed
+            info = VideoInfo("x", title, "UC" + str(number) * 22, "canal", subscribers=subs)
+            total, _ = await self.filter._suspicion(info)
+            self.assertEqual(total >= 3, blocked, (subs, title, created, recent))
+
+    async def test_copied_stories(self):
+        async def feed(channel_id):
+            return "2020-02-01", [], ["Outro", titles[channel_id]]
+
+        yuzo, drazen, fan = "UC" + "y" * 22, "UC" + "z" * 22, "UC" + "w" * 22
+        titles = {
+            yuzo: "E Se a Sua AVÓ Estivesse Te Treinando em SEGREDO Há 15 ANOS… Sem VOCÊ Saber?",
+            drazen: "E se sua AVÓ estivesse te TREINANDO em SEGREDO por anos... SEM VOCÊ saber?",
+            fan: "Rotina da manhã com a minha bebê reborn",
+        }
+        self.filter._feed = feed
+        points = {}
+        for channel, subs in ((yuzo, 435), (drazen, 14700), (fan, 435), (yuzo, 435)):
+            info = VideoInfo("x", titles[channel], channel, "canal", subscribers=subs)
+            points[channel] = (await self.filter._suspicion(info))[0]
+        self.assertEqual(points, {yuzo: 4, drazen: 3, fan: 1})
+        self.assertFalse(same_story("Rotina da manhã da bebê", "Rotina da manhã da bebê reborn"))
+
+        async def story_feed(channel_id):
+            return "2020-02-01", [], ["E se você sumisse?"] * 5 + ["Outro"] * 5
+
+        self.filter._feed = story_feed
+        info = VideoInfo("x", "E se tudo parasse?", "UC" + "v" * 22, "c", subscribers=50_000)
+        self.assertEqual((await self.filter._suspicion(info))[0], 2)
+        info.title = "E se você parasse?"
+        self.assertEqual((await self.filter._suspicion(info))[0], 3)
+
+    async def test_block_and_allow(self):
+        info = VideoInfo("normal", "", CHANNELS["a"], "Canal A")
+        self.filter.add_channel(info, allow=False)
+        self.assertEqual((await self.filter.check("normal")).reason, "canal bloqueado por você")
+        self.filter.add_channel(info, allow=True)
+        self.assertFalse((await self.filter.check("normal")).blocked)
+        self.assertIn(CHANNELS["e"], self.filter.allowed)
+
+    def test_status(self):
+        self.filter.write_status([("TV", True)])
+        status = json.loads((self.filter.dir / "estado.json").read_text())
+        self.assertEqual(status["tvs"], [{"nome": "TV", "conectada": True}])
+        self.assertEqual(list(self.filter.dir.glob(".*.tmp")), [])
+
+    def test_counts(self):
+        texts = {"725 inscritos": 725, "1,25 mil inscritos": 1250, "3,4 mi de inscritos": 3400000}
+        for text, number in texts.items():
+            self.assertEqual(youtube_label.parse_count(text), number)
+        self.assertIsNone(youtube_label.parse_count(""))
+
+    async def test_observe_mode_only_records(self):
+        self.filter.settings_file.write_text(json.dumps({"modo": "observar"}))
+        device, _ = await self.play("label")
+        self.assertEqual(device.lounge_controller.calls, [])
+        entry = json.loads(self.filter.history_file.read_text().splitlines()[-1])
+        self.assertEqual((entry["ai_label"], entry["pulado"]), (True, False))
+
+    def test_video_ids(self):
+        for text in (
+            "dQw4w9WgXcQ",
+            "https://youtu.be/dQw4w9WgXcQ?t=3",
+            "https://www.youtube.com/shorts/dQw4w9WgXcQ",
+            "https://www.youtube.com/watch?app=x&v=dQw4w9WgXcQ",
+        ):
+            self.assertEqual(youtube_label.video_id_from(text), "dQw4w9WgXcQ")
+        self.assertIsNone(youtube_label.video_id_from("https://www.youtube.com/@canal"))
+
+
+if __name__ == "__main__":
+    unittest.main()

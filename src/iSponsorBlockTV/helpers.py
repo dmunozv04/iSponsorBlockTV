@@ -1,14 +1,30 @@
+import asyncio
 import json
 import logging
 import os
+import re
 import sys
 import time
 
+import aiohttp
 import rich_click as click
 from appdirs import user_data_dir
 
 from . import config_setup, main, setup_wizard
+from .content_filter import ContentFilter
+from .youtube_label import video_id_from
 from .constants import config_file_blacklist_keys, github_wiki_base_url, SponsorBlock_api
+
+
+class HideTokens(logging.Filter):
+    """The lounge token gives control of the TV, so it must not end up in shared logs"""
+
+    def filter(self, record):
+        record.msg = re.sub(
+            r"(lounge id(?: token)? )[\w-]{20,}", r"\1[oculto]", record.getMessage()
+        )
+        record.args = None
+        return True
 
 
 class Device:
@@ -165,6 +181,7 @@ def cli(ctx, data, debug, http_tracing, setup, setup_cli):
     ctx.obj["logger"] = logger
     sh = logging.StreamHandler()
     sh.setFormatter(logging.Formatter("%(asctime)s - %(name)s - %(levelname)s - %(message)s"))
+    sh.addFilter(HideTokens())
     logger.addHandler(sh)
 
     if debug:
@@ -222,6 +239,49 @@ def start(ctx):
     config = Config(ctx.obj["data_dir"])
     config.validate()
     main.main(config, ctx.obj["debug"], ctx.obj["http_tracing"])
+
+
+@cli.command()
+@click.argument("videos", nargs=-1, required=True)
+@click.pass_context
+def check(ctx, videos):
+    """Show what the content filter decides for VIDEOS (links or ids), without a TV"""
+
+    async def run():
+        async with aiohttp.ClientSession(trust_env=True) as session:
+            content_filter = ContentFilter(ctx.obj["data_dir"], session)
+            for text in videos:
+                video_id = video_id_from(text)
+                if not video_id:
+                    print(f"Link ou ID inválido: {text}")
+                    continue
+                verdict = await content_filter.check(video_id)
+                print(f"\n{verdict.describe()}")
+
+    asyncio.run(run())
+
+
+@cli.command(name="channel")
+@click.argument("action", type=click.Choice(["block", "allow"]))
+@click.argument("videos", nargs=-1, required=True)
+@click.pass_context
+def channel_command(ctx, action, videos):
+    """Block or allow the channels of VIDEOS (links or ids). No restart needed"""
+
+    async def run():
+        async with aiohttp.ClientSession(trust_env=True) as session:
+            content_filter = ContentFilter(ctx.obj["data_dir"], session)
+            for text in videos:
+                video_id = video_id_from(text)
+                info = (await content_filter.check(video_id)).info if video_id else None
+                if not info or not info.channel_id:
+                    print(f"Não consegui identificar o canal de {text}")
+                    continue
+                content_filter.add_channel(info, action == "allow")
+                done = "permitido" if action == "allow" else "bloqueado"
+                print(f"Canal {done}: {info.channel} ({info.channel_id})")
+
+    asyncio.run(run())
 
 
 # Create fake "self" group to show pyapp options in help menu

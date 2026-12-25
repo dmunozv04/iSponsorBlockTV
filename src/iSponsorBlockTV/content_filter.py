@@ -1,0 +1,379 @@
+"""Decides whether a video must be skipped: AI label, blocked channels and title rules.
+
+Everything lives in <data dir>/filtro. Settings and lists are re-read when they change,
+so there is no need to restart. If YouTube can't be reached the video is allowed.
+"""
+
+import asyncio
+import json
+import logging
+import os
+import random
+import re
+import time
+import xml.etree.ElementTree as ET
+from collections import OrderedDict
+from dataclasses import asdict, dataclass
+from datetime import date
+from pathlib import Path
+
+import aiohttp
+
+from . import youtube_label
+from .youtube_label import VideoInfo
+
+CHANNEL_ID = re.compile(r"UC[\w-]{22}")
+AISLIST = (
+    "https://raw.githubusercontent.com/Override92/AiSList/main/AiSList/"
+    "aislist_blocklist_channelids.txt"
+)
+FEED = "https://www.youtube.com/feeds/videos.xml?channel_id="
+NS = {"a": "http://www.w3.org/2005/Atom", "y": "http://www.youtube.com/xml/schemas/2015"}
+MANUAL_FILE = "manual.txt"
+DEFAULTS = {
+    "ativo": True,
+    "modo": "pular",
+    "pular_com_selo_ia": True,
+    "usar_aislist": True,
+    "titulos_regex": [
+        r"\bAI ASMR\b",
+        r"#(ia|ai|aivideo|aigenerated|inteligenciaartificial|veo ?3|sora2?)\b",
+        r"(feito|gerado|criado|animados?) (com|por) ia\b",
+    ],
+    "pontos_para_pular": 3,
+    "poucos_inscritos": 10000,
+    "canal_novo_dias": 365,
+    "titulos_suspeitos_regex": [
+        r"^e se (a|o|os|as|um|uma|voc[eê]|seu|sua|ningu[eé]m|todo|cada)\b",
+        r"\bness[ae] (cidade|mundo)\b",
+        r"milion[aá]ri[ao]",
+        r"sem (voc[eê] )?(saber|imaginar)",
+        r"\b(neymar|ronaldo|messi|yamal|mavie)\b",
+    ],
+    "selos_para_bloquear_canal": 3,
+    "max_pulos_seguidos": 6,
+    "versao_cliente_youtube": youtube_label.CLIENT_VERSION,
+}
+
+
+@dataclass
+class Verdict:
+    info: VideoInfo
+    blocked: bool = False
+    reason: str = ""
+    points: str = ""
+
+    def describe(self):
+        """The details shown both by the check command and while the TV is playing"""
+        info = self.info
+        why = self.reason or "abaixo do limite para pular"
+        return "\n".join(
+            (
+                info.title or info.video_id,
+                f"  link: https://www.youtube.com/watch?v={info.video_id}",
+                f"  canal: {info.channel} ({info.channel_id})",
+                f"  indícios: {self.points or '-'}",
+                f"  selo de IA: {'sim' if info.ai_label else 'não'}",
+                f"  decisão: {'PULAR' if self.blocked else 'liberar'} ({why})",
+            )
+        )
+
+
+def write_atomic(path, text, temp_dir):
+    """The control panel uses the same files: it must never see one half written"""
+    temp = temp_dir / f".{path.name}.{os.getpid()}.tmp"
+    temp.write_text(text, encoding="utf-8")
+    temp.replace(path)
+
+
+def _words(title):
+    return set(re.findall(r"\w+", title.lower()))
+
+
+def same_story(title, other):
+    """Nearly the same long title, as in channels that copy each other's scripts"""
+    a, b = _words(title), _words(other)
+    common = len(a & b)
+    return common >= 7 and common / len(a | b) >= 0.6
+
+
+class ContentFilter:
+    def __init__(self, data_dir, web_session):
+        self.dir = Path(data_dir) / "filtro"
+        self.session = web_session
+        self.logger = logging.getLogger("iSponsorBlockTV-filtro")
+        self.settings_file = self.dir / "filtro.json"
+        self.allowed_file = self.dir / "permitidos.txt"
+        self.blocked_dir = self.dir / "bloqueados"
+        self.auto_file = self.dir / "canais_com_selo.json"
+        self.aislist_file = self.dir / "aislist.txt"
+        self.history_file = self.dir / "historico.jsonl"
+        self.settings = dict(DEFAULTS)
+        self.allowed, self.blocked, self.aislist = set(), set(), set()
+        self.title_rules = []
+        self.suspect_rules = []
+        self.profile_file = self.dir / "perfis.json"
+        self._stamp = None
+        self._infos = OrderedDict()
+        self._lock = asyncio.Lock()
+        self._aislist_try = 0
+        self._prepare()
+
+    def _prepare(self):
+        self.blocked_dir.mkdir(parents=True, exist_ok=True)
+        if not self.settings_file.exists():
+            self.settings_file.write_text(
+                json.dumps(DEFAULTS, indent=2, ensure_ascii=False), encoding="utf-8"
+            )
+        if not self.allowed_file.exists():
+            self.allowed_file.write_text(
+                "# Canais que nunca devem ser bloqueados: um ID (UC...) por linha\n",
+                encoding="utf-8",
+            )
+        try:
+            self.auto = json.loads(self.auto_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            self.auto = {}
+        try:
+            self.profiles = json.loads(self.profile_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            self.profiles = {}
+        self.reload()
+
+    def reload(self):
+        files = [self.settings_file, self.allowed_file, *sorted(self.blocked_dir.glob("*"))]
+        files = [f for f in files if f.is_file()]
+        stamp = tuple((str(f), f.stat().st_mtime_ns) for f in files)
+        if stamp == self._stamp:
+            return
+        self._stamp = stamp
+        try:
+            loaded = json.loads(self.settings_file.read_text(encoding="utf-8"))
+            settings = {**DEFAULTS, **loaded}
+            rules = [re.compile(r, re.IGNORECASE) for r in settings["titulos_regex"]]
+            suspect = [re.compile(r, re.IGNORECASE) for r in settings["titulos_suspeitos_regex"]]
+            self.settings, self.title_rules, self.suspect_rules = settings, rules, suspect
+        except (OSError, ValueError, TypeError, re.error) as error:
+            self.logger.error("filtro.json inválido, mantendo o anterior: %s", error)
+        # Any file with channel ids works: MacroDroid's JSON, a CSV, a plain list
+        self.allowed = self._ids(self.allowed_file)
+        self.blocked = set().union(*(self._ids(f) for f in files if f.parent == self.blocked_dir))
+        self.logger.info(
+            "Filtro: modo %s, %d canais bloqueados, %d permitidos",
+            self.settings["modo"] if self.settings["ativo"] else "desligado",
+            len(self.blocked),
+            len(self.allowed),
+        )
+
+    @staticmethod
+    def _ids(path):
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+            return set(CHANNEL_ID.findall(re.sub(r"#.*", "", text)))
+        except OSError:
+            return set()
+
+    async def _load_aislist(self):
+        path = self.aislist_file
+        fresh = path.exists() and time.time() - path.stat().st_mtime < 86400
+        if not fresh and time.time() - self._aislist_try > 3600:
+            self._aislist_try = time.time()
+            try:
+                timeout = aiohttp.ClientTimeout(total=60)
+                async with self.session.get(AISLIST, timeout=timeout) as response:
+                    response.raise_for_status()
+                    text = await response.text()
+                if len(CHANNEL_ID.findall(text)) > 1000:
+                    path.write_text(text, encoding="utf-8")
+                    self.aislist = set()
+            except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as error:
+                self.logger.warning("Não consegui atualizar a AiSList: %s", error)
+        if not self.aislist and path.exists():
+            self.aislist = self._ids(path)
+
+    async def _info(self, video_id):
+        async with self._lock:
+            if video_id in self._infos:
+                self._infos.move_to_end(video_id)
+                return self._infos[video_id]
+            body = youtube_label.request_body(video_id, self.settings["versao_cliente_youtube"])
+            async with self.session.post(
+                youtube_label.NEXT_URL,
+                json=body,
+                headers=youtube_label.HEADERS,
+                timeout=aiohttp.ClientTimeout(total=10),
+            ) as response:
+                response.raise_for_status()
+                info = youtube_label.parse_next(video_id, await response.json(content_type=None))
+            self._infos[video_id] = info
+            if len(self._infos) > 500:
+                self._infos.popitem(last=False)
+            return info
+
+    async def _feed(self, channel_id):
+        timeout = aiohttp.ClientTimeout(total=10)
+        async with self.session.get(FEED + channel_id, timeout=timeout) as response:
+            response.raise_for_status()
+            root = ET.fromstring(await response.text())
+        created = (root.findtext("a:published", namespaces=NS) or "")[:10]
+        entries = root.findall("a:entry", NS)
+        videos = [e.findtext("y:videoId", namespaces=NS) for e in entries]
+        titles = [e.findtext("a:title", namespaces=NS) or "" for e in entries]
+        return created, [v for v in videos if v], titles
+
+    async def _profile(self, channel_id):
+        """Creation date and how many of the 4 latest videos have the label (kept 30 days)"""
+        saved = self.profiles.get(channel_id)
+        if saved and "titulos" in saved and time.time() - saved["em"] < 30 * 86400:
+            return saved
+        created, videos, titles = await self._feed(channel_id)
+        labels = 0
+        for video_id in videos[:4]:
+            try:
+                labels += (await self._info(video_id)).ai_label
+            except ValueError:
+                pass  # Removed or restricted video
+        saved = {"em": time.time(), "criado": created, "selos": labels, "titulos": titles}
+        self.profiles[channel_id] = saved
+        self.profile_file.write_text(json.dumps(self.profiles), encoding="utf-8")
+        return saved
+
+    async def _suspicion(self, info):
+        """Weak signals added up, only for channels that aren't big. Returns (points, text)"""
+        if not info.channel_id or info.subscribers is None:
+            return 0, "número de inscritos não disponível, não pontua"
+        if info.subscribers >= 100_000:
+            return 0, f"{info.subscribers} inscritos, canal grande não pontua"
+        points, facts = 0, [f"{info.subscribers} inscritos"]
+        points += info.subscribers < self.settings["poucos_inscritos"]
+        if self._is_typical(info.title):
+            points += 1
+            facts.append("título típico")
+        try:
+            profile = await self._profile(info.channel_id)
+        except (aiohttp.ClientError, asyncio.TimeoutError, ET.ParseError) as error:
+            self.logger.warning("Sem perfil do canal %s: %s", info.channel, error)
+            return points, ", ".join(facts)
+        if profile["criado"]:
+            facts.append(f"criado em {profile['criado']}")
+            age = (date.today() - date.fromisoformat(profile["criado"])).days
+            points += age < self.settings["canal_novo_dias"]
+        titles = profile["titulos"]
+        typical = sum(map(self._is_typical, titles))
+        if typical >= 4 and typical / len(titles) >= 0.4:
+            points += 2
+            facts.append(f"{typical} de {len(titles)} títulos recentes são típicos")
+        copies = [
+            title
+            for channel_id, other in self.profiles.items()
+            if channel_id != info.channel_id
+            for title in other.get("titulos", [])
+            if same_story(info.title, title)
+        ]
+        if copies:
+            points += 2
+            facts.append("título quase igual ao de outro canal")
+        if profile["selos"]:
+            points += 2 if profile["selos"] == 1 else 3
+            facts.append(f"selo em {profile['selos']} dos 4 vídeos recentes")
+        return points, ", ".join(facts)
+
+    def _is_typical(self, title):
+        return any(rule.search(title) for rule in self.suspect_rules)
+
+    def add_channel(self, info, allow):
+        """Adds the channel to one list and removes it from the other"""
+        manual = self.blocked_dir / MANUAL_FILE
+        add, remove = (self.allowed_file, manual) if allow else (manual, self.allowed_file)
+        for path in (add, remove):
+            lines = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+            lines = [x for x in lines if info.channel_id not in x.split("#")[0]]
+            if path == add:
+                lines.append(f"{info.channel_id}  # {info.channel}")
+            write_atomic(path, "".join(x + "\n" for x in lines), self.dir)
+
+    async def replacement(self):
+        """A recent video from a random allowed channel, or None"""
+        channels = random.sample(sorted(self.allowed), min(3, len(self.allowed)))
+        for channel_id in channels:
+            try:
+                videos = (await self._feed(channel_id))[1]
+            except (aiohttp.ClientError, asyncio.TimeoutError, ET.ParseError):
+                continue
+            for video_id in random.sample(videos, min(2, len(videos))):
+                verdict = await self.check(video_id)
+                if verdict.info.channel_id and not verdict.blocked:
+                    return video_id
+        return None
+
+    def _auto_blocked(self, channel_id):
+        limit = self.settings["selos_para_bloquear_canal"]
+        return limit > 0 and len(self.auto.get(channel_id, {}).get("videos", [])) >= limit
+
+    def _count_label(self, info):
+        if not info.channel_id:
+            return
+        entry = self.auto.setdefault(info.channel_id, {"canal": info.channel, "videos": []})
+        if info.video_id not in entry["videos"]:
+            entry["videos"].append(info.video_id)
+            self.auto_file.write_text(
+                json.dumps(self.auto, indent=2, ensure_ascii=False), encoding="utf-8"
+            )
+
+    async def check(self, video_id):
+        self.reload()
+        try:
+            info = await self._info(video_id)
+        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as error:
+            self.logger.warning("Sem dados do vídeo %s, liberado: %s", video_id, error)
+            return Verdict(VideoInfo(video_id), reason=f"sem dados: {error}")
+        if self.settings["usar_aislist"]:
+            await self._load_aislist()
+        reason = ""
+        if info.ai_label:
+            self._count_label(info)
+        if info.ai_label and self.settings["pular_com_selo_ia"]:
+            reason = "selo de IA do YouTube"
+        elif info.channel_id not in self.allowed:
+            if info.channel_id in self.blocked:
+                reason = "canal bloqueado por você"
+            elif self.settings["usar_aislist"] and info.channel_id in self.aislist:
+                reason = "canal na AiSList"
+            elif self._auto_blocked(info.channel_id):
+                reason = "canal com vários vídeos com selo de IA"
+            elif any(rule.search(info.title) for rule in self.title_rules):
+                reason = "título"
+        points = ""
+        if not reason and info.channel_id in self.allowed:
+            points = "canal permitido, não pontua"
+        elif not reason:
+            limit = self.settings["pontos_para_pular"]
+            if limit > 0:
+                total, facts = await self._suspicion(info)
+                points = f"{total} pontos: {facts}" if facts else ""
+                if total >= limit:
+                    reason = f"perfil suspeito ({points})"
+        return Verdict(info, bool(reason), reason, points)
+
+    def write_status(self, devices):
+        """Heartbeat for the control panel: {"quando": epoch, "tvs": [...]}"""
+        status = {
+            "quando": time.time(),
+            "tvs": [{"nome": name, "conectada": connected} for name, connected in devices],
+        }
+        write_atomic(self.dir / "estado.json", json.dumps(status, ensure_ascii=False), self.dir)
+
+    def should_skip(self, verdict):
+        return verdict.blocked and self.settings["ativo"] and self.settings["modo"] == "pular"
+
+    def record(self, verdict, device):
+        entry = {
+            "quando": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+            "tv": device,
+            **asdict(verdict.info),
+            "motivo": verdict.reason,
+            "indicios": verdict.points,
+            "pulado": self.should_skip(verdict),
+        }
+        with self.history_file.open("a", encoding="utf-8") as file:
+            file.write(json.dumps(entry, ensure_ascii=False) + "\n")

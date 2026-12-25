@@ -7,17 +7,23 @@ from typing import Optional
 import aiohttp
 
 from . import api_helpers, ytlounge
+from .content_filter import ContentFilter
 from .debug_helpers import AiohttpTracer
 
 
 class DeviceListener:
-    def __init__(self, api_helper, config, device, debug: bool, web_session):
+    def __init__(self, api_helper, config, device, debug: bool, web_session, content_filter=None):
+        self.content_filter = content_filter
+        self.filter_task: Optional[asyncio.Task] = None
+        self.filtered_video = None
+        self.recent_skips = []
+        self.left_video = None
         self.task: Optional[asyncio.Task] = None
         self.api_helper = api_helper
         self.offset = device.offset
         self.name = device.name
         self.cancelled = False
-        self.logger = logging.getLogger(f"iSponsorBlockTV-{device.screen_id}")
+        self.logger = logging.getLogger(f"iSponsorBlockTV-{device.name}")
         self.web_session = web_session
         self.lounge_controller = ytlounge.YtLoungeApi(
             device.screen_id, config, api_helper, self.logger
@@ -81,11 +87,72 @@ class DeviceListener:
     # Method called on playback state change
     async def __call__(self, state):
         time_start = time.monotonic()
+        if self.left_video and state.videoId == self.left_video and state.state.value == 1:
+            self.left_video = self.filtered_video = None  # Played again after leaving it
+        self.start_filter(state.videoId)
         try:
             self.task.cancel()
         except BaseException:
             pass
         self.task = asyncio.create_task(self.process_playstatus(state, time_start))
+
+    # Checks each new video once. It has its own task because self.task is
+    # cancelled every time the playback state changes
+    def start_filter(self, video_id):
+        if not self.content_filter or video_id == self.filtered_video:
+            return
+        self.filtered_video = video_id
+        if self.filter_task:
+            self.filter_task.cancel()
+            self.filter_task = None
+        if video_id:
+            self.filter_task = asyncio.create_task(self.filter_video(video_id))
+
+    async def filter_video(self, video_id):
+        try:
+            verdict = await self.content_filter.check(video_id)
+            self.content_filter.record(verdict, self.name)
+            mode = (
+                ""
+                if self.content_filter.should_skip(verdict) or not verdict.blocked
+                else ("\n  (só registrado: o filtro está desligado ou em modo observar)")
+            )
+            self.logger.info("Assistindo: %s%s", verdict.describe(), mode)
+            if self.content_filter.should_skip(verdict):
+                await self.skip_video(video_id)
+        except Exception:
+            self.logger.exception("Filter failed for video %s", video_id)
+
+    async def still_playing(self, video_id, seconds):
+        await asyncio.sleep(seconds)
+        return self.lounge_controller.current_video_id == video_id
+
+    async def skip_video(self, video_id):
+        controller = self.lounge_controller
+        await controller.pause()  # Hold it while looking for something else
+        now = time.monotonic()
+        self.recent_skips = [t for t in self.recent_skips if now - t < 120] + [now]
+        if len(self.recent_skips) <= self.content_filter.settings["max_pulos_seguidos"]:
+            target = controller.up_next
+            if (
+                not target
+                or target == video_id
+                or (await self.content_filter.check(target)).blocked
+            ):
+                target = await self.content_filter.replacement()
+            if target and target != video_id:
+                self.logger.info("Playing %s instead of %s", target, video_id)
+                await controller.play_video(target)
+                if not await self.still_playing(video_id, 6):
+                    return
+        # Nothing to play instead, or too many skips in a row: jump to the end
+        self.logger.info("Ending blocked video %s", video_id)
+        if controller.duration > 5:
+            await controller.seek_to(controller.duration - 1)
+            await self.still_playing(video_id, 3)
+        if controller.is_playing(video_id):
+            await controller.pause()
+        self.left_video = video_id
 
     # Processes the playback state change
     async def process_playstatus(self, state, time_start):
@@ -134,6 +201,8 @@ class DeviceListener:
         await self.lounge_controller.disconnect()
         if self.task:
             self.task.cancel()
+        if self.filter_task:
+            self.filter_task.cancel()
         if self.lounge_controller.subscribe_task_watchdog:
             self.lounge_controller.subscribe_task_watchdog.cancel()
         if self.lounge_controller.subscribe_task:
@@ -184,12 +253,14 @@ async def main_async(config, debug, http_tracing):
         web_session = aiohttp.ClientSession(trust_env=config.use_proxy, connector=tcp_connector)
 
     api_helper = api_helpers.ApiHelper(config, web_session)
+    content_filter = ContentFilter(config.data_dir, web_session)
     for i in config.devices:
-        device = DeviceListener(api_helper, config, i, debug, web_session)
+        device = DeviceListener(api_helper, config, i, debug, web_session, content_filter)
         devices.append(device)
         await device.initialize_web_session()
         tasks.append(loop.create_task(device.loop()))
         tasks.append(loop.create_task(device.refresh_auth_loop()))
+    tasks.append(loop.create_task(status_loop(content_filter, devices)))
     signal(SIGTERM, handle_signal)
     signal(SIGINT, handle_signal)
     try:
@@ -204,6 +275,17 @@ async def main_async(config, debug, http_tracing):
         await web_session.close()
         await tcp_connector.close()
         print("Exited")
+
+
+async def status_loop(content_filter, devices):
+    while True:
+        try:
+            content_filter.write_status(
+                [(d.name, d.lounge_controller.connected()) for d in devices]
+            )
+        except OSError as error:
+            content_filter.logger.warning("Não consegui gravar o estado: %s", error)
+        await asyncio.sleep(15)
 
 
 def main(config, debug, http_tracing):

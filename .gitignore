@@ -160,3 +160,7 @@ data/config.json
 .DS_Store
 
 .DS_Store
+
+# Dados locais do filtro (pareamento e histórico)
+/dados/
+/.filtro-dados
