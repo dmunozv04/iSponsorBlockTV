@@ -192,13 +192,11 @@ class DeviceListener:
         now = time.monotonic()
         self.recent_skips = [t for t in self.recent_skips if now - t < 120] + [now]
         if len(self.recent_skips) <= self.content_filter.settings["max_pulos_seguidos"]:
-            target = controller.up_next
-            if (
-                not target
-                or target == video_id
-                or (await self.content_filter.check(target)).blocked
-            ):
-                target = await self.content_filter.replacement()
+            target = await self.content_filter.replacement()
+            if not target:  # No allowed channel available: what YouTube would play next
+                target = controller.up_next
+                if target and (await self.content_filter.check(target)).blocked:
+                    target = None
             if target and target != video_id:
                 self.logger.info("Playing %s instead of %s", target, video_id)
                 await controller.play_video(target)

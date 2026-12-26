@@ -12,7 +12,7 @@ import random
 import re
 import time
 import xml.etree.ElementTree as ET
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from dataclasses import asdict, dataclass
 from datetime import date
 from pathlib import Path
@@ -128,6 +128,8 @@ class ContentFilter:
         self._stamp = None
         self.generation = 0  # Goes up when the settings or the lists change
         self._infos = OrderedDict()
+        self._used_channels = deque(maxlen=200)  # Replacements, the latest at the end
+        self._used_videos = deque(maxlen=200)
         self._lock = asyncio.Lock()
         self._aislist_lock = asyncio.Lock()
         self.aislist_state_file = self.dir / "aislist.json"
@@ -369,16 +371,25 @@ class ContentFilter:
             write_atomic(path, "".join(x + "\n" for x in lines), self.dir)
 
     async def replacement(self):
-        """A recent video from a random allowed channel, or None"""
-        channels = random.sample(sorted(self.allowed), min(3, len(self.allowed)))
-        for channel_id in channels:
+        """A recent video from a random allowed channel, or None. Avoids the latest choices"""
+        channels = random.sample(sorted(self.allowed), len(self.allowed))
+        # The channels used most recently go last, so they only repeat when there are few
+        used = list(self._used_channels)
+        channels.sort(key=lambda c: used.index(c) + 1 if c in used else 0)
+        for channel_id in channels[:6]:
             try:
                 videos = (await self._feed(channel_id))[1]
-            except (aiohttp.ClientError, asyncio.TimeoutError, ET.ParseError):
+            except (aiohttp.ClientError, asyncio.TimeoutError, ET.ParseError) as error:
+                self.logger.warning("Sem os vídeos do canal %s: %s", channel_id, error)
                 continue
-            for video_id in random.sample(videos, min(2, len(videos))):
+            fresh = [v for v in videos if v not in self._used_videos] or videos
+            for video_id in random.sample(fresh, min(2, len(fresh))):
                 verdict = await self.check(video_id)
                 if verdict.info.channel_id and not verdict.blocked:
+                    if channel_id in self._used_channels:
+                        self._used_channels.remove(channel_id)
+                    self._used_channels.append(channel_id)
+                    self._used_videos.append(video_id)
                     return video_id
         return None
 

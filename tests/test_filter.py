@@ -150,6 +150,32 @@ class FilterTest(unittest.IsolatedAsyncioTestCase):
         await device.filter_task
         self.assertGreaterEqual(device.lounge_controller.calls.count("pause"), 2)
 
+    async def test_replacement_varies(self):
+        ids = ["UC" + c * 22 for c in "ghijk"]
+        self.filter.allowed_file.write_text("\n".join(ids))
+
+        async def feed(channel_id):
+            return "2020-01-01", [f"{channel_id[2]}{n}" for n in range(3)], []
+
+        async def info(video_id):
+            return VideoInfo(video_id, "Vídeo", "UC" + video_id[0] * 22, "Canal")
+
+        self.filter._feed, self.filter._info = feed, info
+        chosen = [await self.filter.replacement() for _ in range(15)]
+        for turn in (chosen[:5], chosen[5:10], chosen[10:]):  # Every channel before repeating one
+            self.assertEqual({video[0] for video in turn}, set("ghijk"))
+        self.assertEqual(len(set(chosen)), 15)
+        self.assertIsNotNone(await self.filter.replacement())  # All seen: repeats
+
+        # An allowed channel comes before the video YouTube suggests
+        self.filter._info = lambda v: info(v) if v != "label" else self.label()
+        device, _ = await self.play("label", up_next="g1")
+        play = next(c for c in device.lounge_controller.calls if c.startswith("play"))
+        self.assertEqual(play, f"play {self.filter._used_videos[-1]}")
+
+    async def label(self):
+        return youtube_label.parse_next("label", VIDEOS["label"])
+
     async def test_suspicion(self):
         today = date.today().isoformat()
         cases = [
