@@ -31,7 +31,7 @@ São relidos sozinhos, sem reiniciar.
 | `bloqueados/` | Qualquer arquivo com IDs `UC...`, inclusive o JSON do MacroDroid |
 | `permitidos.txt` | Canais confiáveis: não são bloqueados e servem de substitutos quando um vídeo é pulado. Vídeos deles com selo de IA ainda são pulados |
 | `canais_com_selo.json` | Canais em que o filtro já viu o selo |
-| `estado.json` | Sinal de vida e TVs conectadas, atualizado a cada 15 s |
+| `estado.json` | Sinal de vida, TVs conectadas e o que está tocando em cada uma. Gravado quando algo muda e a cada 15 s |
 | `historico.jsonl` | Cada vídeo tocado, com canal, selo e decisão |
 
 ## `filtro.json`

@@ -80,6 +80,10 @@ class YtLoungeApi(pyytlounge.YtLoungeApi):
         return self._playback_state.videoId
 
     @property
+    def playback(self):
+        return self._playback_state
+
+    @property
     def duration(self) -> float:
         return self._playback_state.duration or 0.0
 

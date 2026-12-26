@@ -11,7 +11,7 @@ from pyytlounge.models import State
 
 from iSponsorBlockTV import youtube_label
 from iSponsorBlockTV.content_filter import ContentFilter, same_story
-from iSponsorBlockTV.main import DeviceListener
+from iSponsorBlockTV.main import DeviceListener, status_loop
 from iSponsorBlockTV.youtube_label import VideoInfo
 
 CHANNELS = {c: "UC" + c * 22 for c in "abcdef"}
@@ -107,6 +107,7 @@ class FilterTest(unittest.IsolatedAsyncioTestCase):
         device = DeviceListener.__new__(DeviceListener)
         device.content_filter, device.name, device.recent_skips = self.filter, "TV", []
         device.filter_task = device.filtered_video = device.left_video = device.task = None
+        device.status_changed, device.action, device.state_time = None, "", 0
         device.logger = self.filter.logger
         device.lounge_controller = FakeLounge(**lounge)
         device.lounge_controller.current_video_id = video_id
@@ -204,10 +205,41 @@ class FilterTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn(CHANNELS["e"], self.filter.allowed)
 
     def test_status(self):
-        self.filter.write_status([("TV", True)])
+        self.filter.write_status([{"nome": "TV", "conectada": True}])
         status = json.loads((self.filter.dir / "estado.json").read_text())
         self.assertEqual(status["tvs"], [{"nome": "TV", "conectada": True}])
         self.assertEqual(list(self.filter.dir.glob(".*.tmp")), [])
+
+    async def test_now_playing(self):
+        device, _ = await self.play("label")
+        controller = device.lounge_controller
+        controller.connected = lambda: True
+        controller.playback_speed = 1.0
+        controller.current_video_id = "label"
+        controller.playback = SimpleNamespace(state=State.Paused, currentTime=12.5)
+        now = device.status()["agora"]
+        self.assertEqual((now["estado"], now["posicao"], now["duracao"]), ("paused", 12.5, 100.0))
+        self.assertEqual(
+            (now["title"], now["ai_label"], now["pulado"]), ("Gatinho fofo", True, True)
+        )
+        json.dumps(now)
+        controller.current_video_id = "normal"  # The verdict of the previous video isn't used
+        self.assertNotIn("title", device.status()["agora"])
+        controller.connected = lambda: False
+        self.assertIsNone(device.status()["agora"])
+
+    async def test_status_loop_reacts_to_changes(self):
+        device, _ = await self.play("normal")
+        device.lounge_controller.connected = lambda: False
+        device.status_changed = asyncio.Event()
+        task = asyncio.create_task(status_loop(self.filter, [device], device.status_changed))
+        await asyncio.sleep(0.05)
+        status_file = self.filter.dir / "estado.json"
+        status_file.unlink()
+        device.notify("verificando")
+        await asyncio.sleep(1.2)
+        self.assertTrue(status_file.exists())
+        task.cancel()
 
     def test_counts(self):
         texts = {"725 inscritos": 725, "1,25 mil inscritos": 1250, "3,4 mi de inscritos": 3400000}

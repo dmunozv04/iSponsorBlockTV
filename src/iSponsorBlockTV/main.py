@@ -18,6 +18,10 @@ class DeviceListener:
         self.filtered_video = None
         self.recent_skips = []
         self.left_video = None
+        self.verdict = None
+        self.action = ""
+        self.state_time = time.time()
+        self.status_changed: Optional[asyncio.Event] = None
         self.task: Optional[asyncio.Task] = None
         self.api_helper = api_helper
         self.offset = device.offset
@@ -87,6 +91,8 @@ class DeviceListener:
     # Method called on playback state change
     async def __call__(self, state):
         time_start = time.monotonic()
+        self.state_time = time.time()
+        self.notify()
         if self.left_video and state.videoId == self.left_video and state.state.value == 1:
             self.left_video = self.filtered_video = None  # Played again after leaving it
         self.start_filter(state.videoId)
@@ -96,12 +102,43 @@ class DeviceListener:
             pass
         self.task = asyncio.create_task(self.process_playstatus(state, time_start))
 
+    def notify(self, action=None):
+        """Something shown in the control panel changed"""
+        if action is not None:
+            self.action = action
+        if self.status_changed:
+            self.status_changed.set()
+
+    def status(self):
+        controller = self.lounge_controller
+        connected = controller.connected()
+        status = {"nome": self.name, "conectada": connected, "agora": None}
+        if not connected or not controller.current_video_id:
+            return status
+        verdict = self.verdict
+        if verdict and verdict.info.video_id != controller.current_video_id:
+            verdict = None  # Still checking the new video
+        playback = controller.playback
+        status["agora"] = {
+            "video_id": controller.current_video_id,
+            "estado": playback.state.name.lower(),
+            "posicao": playback.currentTime or 0,
+            "duracao": controller.duration,
+            "velocidade": controller.playback_speed,
+            "medido": self.state_time,
+            "acao": self.action,
+            **(self.content_filter.entry(verdict, self.name) if verdict else {}),
+        }
+        return status
+
     # Checks each new video once. It has its own task because self.task is
     # cancelled every time the playback state changes
     def start_filter(self, video_id):
         if not self.content_filter or video_id == self.filtered_video:
             return
         self.filtered_video = video_id
+        self.verdict = None
+        self.notify("verificando" if video_id else "")
         if self.filter_task:
             self.filter_task.cancel()
             self.filter_task = None
@@ -112,6 +149,8 @@ class DeviceListener:
         try:
             verdict = await self.content_filter.check(video_id)
             self.content_filter.record(verdict, self.name)
+            self.verdict = verdict
+            self.notify("")
             mode = (
                 ""
                 if self.content_filter.should_skip(verdict) or not verdict.blocked
@@ -129,6 +168,7 @@ class DeviceListener:
 
     async def skip_video(self, video_id):
         controller = self.lounge_controller
+        self.notify("trocando")
         await controller.pause()  # Hold it while looking for something else
         now = time.monotonic()
         self.recent_skips = [t for t in self.recent_skips if now - t < 120] + [now]
@@ -146,6 +186,7 @@ class DeviceListener:
                 if not await self.still_playing(video_id, 6):
                     return
         # Nothing to play instead, or too many skips in a row: jump to the end
+        self.notify("encerrando")
         self.logger.info("Ending blocked video %s", video_id)
         if controller.duration > 5:
             await controller.seek_to(controller.duration - 1)
@@ -153,6 +194,7 @@ class DeviceListener:
         if controller.is_playing(video_id):
             await controller.pause()
         self.left_video = video_id
+        self.notify("encerrado")
 
     # Processes the playback state change
     async def process_playstatus(self, state, time_start):
@@ -254,13 +296,15 @@ async def main_async(config, debug, http_tracing):
 
     api_helper = api_helpers.ApiHelper(config, web_session)
     content_filter = ContentFilter(config.data_dir, web_session)
+    status_changed = asyncio.Event()
     for i in config.devices:
         device = DeviceListener(api_helper, config, i, debug, web_session, content_filter)
+        device.status_changed = status_changed
         devices.append(device)
         await device.initialize_web_session()
         tasks.append(loop.create_task(device.loop()))
         tasks.append(loop.create_task(device.refresh_auth_loop()))
-    tasks.append(loop.create_task(status_loop(content_filter, devices)))
+    tasks.append(loop.create_task(status_loop(content_filter, devices, status_changed)))
     signal(SIGTERM, handle_signal)
     signal(SIGINT, handle_signal)
     try:
@@ -277,15 +321,20 @@ async def main_async(config, debug, http_tracing):
         print("Exited")
 
 
-async def status_loop(content_filter, devices):
+# Written when something changes, and every 15 s as a heartbeat. The control panel
+# works out the position in between, which spares the SD card
+async def status_loop(content_filter, devices, changed):
     while True:
+        changed.clear()
         try:
-            content_filter.write_status(
-                [(d.name, d.lounge_controller.connected()) for d in devices]
-            )
-        except OSError as error:
+            content_filter.write_status([d.status() for d in devices])
+        except Exception as error:  # Never stop the filter because of the panel
             content_filter.logger.warning("Não consegui gravar o estado: %s", error)
-        await asyncio.sleep(15)
+        await asyncio.sleep(1)
+        try:
+            await asyncio.wait_for(changed.wait(), 14)
+        except asyncio.TimeoutError:
+            pass
 
 
 def main(config, debug, http_tracing):

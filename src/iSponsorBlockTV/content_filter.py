@@ -357,17 +357,14 @@ class ContentFilter:
 
     def write_status(self, devices):
         """Heartbeat for the control panel: {"quando": epoch, "tvs": [...]}"""
-        status = {
-            "quando": time.time(),
-            "tvs": [{"nome": name, "conectada": connected} for name, connected in devices],
-        }
+        status = {"quando": time.time(), "tvs": devices}
         write_atomic(self.dir / "estado.json", json.dumps(status, ensure_ascii=False), self.dir)
 
     def should_skip(self, verdict):
         return verdict.blocked and self.settings["ativo"] and self.settings["modo"] == "pular"
 
-    def record(self, verdict, device):
-        entry = {
+    def entry(self, verdict, device):
+        return {
             "quando": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
             "tv": device,
             **asdict(verdict.info),
@@ -375,5 +372,8 @@ class ContentFilter:
             "indicios": verdict.points,
             "pulado": self.should_skip(verdict),
         }
+
+    def record(self, verdict, device):
+        entry = self.entry(verdict, device)
         with self.history_file.open("a", encoding="utf-8") as file:
             file.write(json.dumps(entry, ensure_ascii=False) + "\n")
