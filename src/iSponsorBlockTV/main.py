@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import os
 import time
 from signal import SIGINT, SIGTERM, signal
 from typing import Optional
@@ -284,8 +285,22 @@ async def finish(devices, web_session, tcp_connector):
     await tcp_connector.close()
 
 
-def handle_signal(signum, frame):
-    raise KeyboardInterrupt()
+async def shut_down(devices):
+    """Leaves the TVs and ends the process. The device loops swallow their cancellation,
+    so waiting for them would hang until systemd killed the process (90 s)"""
+    try:
+        await asyncio.wait_for(
+            asyncio.gather(
+                *(device.lounge_controller.disconnect() for device in devices),
+                return_exceptions=True,
+            ),
+            3,
+        )
+    except asyncio.TimeoutError:
+        pass
+    print("Exited", flush=True)
+    logging.shutdown()
+    os._exit(0)
 
 
 async def main_async(config, debug, http_tracing):
@@ -325,6 +340,12 @@ async def main_async(config, debug, http_tracing):
     tasks.append(loop.create_task(status_loop(content_filter, devices, status_changed)))
     tasks.append(loop.create_task(content_filter.aislist_loop()))
     tasks.append(loop.create_task(settings_loop(content_filter, devices)))
+    ending = []
+
+    def handle_signal(*_):
+        if not ending:
+            ending.append(asyncio.run_coroutine_threadsafe(shut_down(devices), loop))
+
     signal(SIGTERM, handle_signal)
     signal(SIGINT, handle_signal)
     try:

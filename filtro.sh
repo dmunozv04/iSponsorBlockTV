@@ -59,7 +59,7 @@ PY
   servico)
     precisa_instalar
     U="$HOME/.config/systemd/user"; mkdir -p "$U"
-    printf '[Unit]\nDescription=Filtro de IA do YouTube na TV\n\n[Service]\nExecStart="%s" --data "%s"\nRestart=always\nRestartSec=10\n\n[Install]\nWantedBy=default.target\n' "$PWD/$APP" "$DADOS" > "$U/filtro-youtube.service"
+    printf '[Unit]\nDescription=Filtro de IA do YouTube na TV\n\n[Service]\nExecStart="%s" --data "%s"\nRestart=always\nRestartSec=10\nTimeoutStopSec=10\n\n[Install]\nWantedBy=default.target\n' "$PWD/$APP" "$DADOS" > "$U/filtro-youtube.service"
     systemctl --user daemon-reload
     systemctl --user enable --now filtro-youtube
     if [ "$(loginctl show-user "$USER" -p Linger --value 2>/dev/null)" != yes ]; then
