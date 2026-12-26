@@ -43,6 +43,8 @@ São relidos sozinhos, sem reiniciar.
   `canal_novo` (criado há menos de `canal_novo_dias`), `titulo_tipico`, `titulos_recentes` (vários
   títulos típicos), `roteiro_copiado` (título quase igual ao de outro canal), `um_selo` e
   `varios_selos` (selo nos 4 vídeos mais recentes). `0` ignora o indício.
+- `aislist_horas`: de quantas em quantas horas conferir a AiSList (padrão 6; ela é publicada a cada 8).
+  Só baixa de novo se mudou. A situação fica em `aislist.json`.
 - `canal_grande`: a partir desse número de inscritos, o canal nunca pontua.
 - `selos_para_bloquear_canal`: vídeos com selo até o canal inteiro ser pulado; `0` desativa.
 - `max_pulos_seguidos`: pulos em 2 minutos antes de só encerrar o vídeo, sem tocar outro.

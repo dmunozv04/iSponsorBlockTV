@@ -28,6 +28,7 @@ AISLIST = (
     "aislist_blocklist_channelids.txt"
 )
 FEED = "https://www.youtube.com/feeds/videos.xml?channel_id="
+AISLIST_RETRY = 15 * 60
 NS = {"a": "http://www.w3.org/2005/Atom", "y": "http://www.youtube.com/xml/schemas/2015"}
 MANUAL_FILE = "manual.txt"
 DEFAULTS = {
@@ -35,6 +36,7 @@ DEFAULTS = {
     "modo": "pular",
     "pular_com_selo_ia": True,
     "usar_aislist": True,
+    "aislist_horas": 6,
     "titulos_regex": [
         r"\bAI ASMR\b",
         r"#(ia|ai|aivideo|aigenerated|inteligenciaartificial|veo ?3|sora2?)\b",
@@ -124,9 +126,13 @@ class ContentFilter:
         self.suspect_rules = []
         self.profile_file = self.dir / "perfis.json"
         self._stamp = None
+        self.generation = 0  # Goes up when the settings or the lists change
         self._infos = OrderedDict()
         self._lock = asyncio.Lock()
-        self._aislist_try = 0
+        self._aislist_lock = asyncio.Lock()
+        self.aislist_state_file = self.dir / "aislist.json"
+        self.aislist_request = self.dir / "aislist.atualizar"
+        self.aislist_state = {}
         self._prepare()
 
     def _prepare(self):
@@ -148,6 +154,12 @@ class ContentFilter:
             self.profiles = json.loads(self.profile_file.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             self.profiles = {}
+        try:
+            self.aislist_state = dict(json.loads(self.aislist_state_file.read_text("utf-8")))
+        except (OSError, ValueError, TypeError):
+            self.aislist_state = {}
+        if self.aislist_file.exists():
+            self.aislist = self._ids(self.aislist_file)
         self.reload()
 
     def reload(self):
@@ -157,6 +169,7 @@ class ContentFilter:
         if stamp == self._stamp:
             return
         self._stamp = stamp
+        self.generation += 1
         try:
             loaded = json.loads(self.settings_file.read_text(encoding="utf-8"))
             settings = {**DEFAULTS, **loaded}
@@ -184,23 +197,68 @@ class ContentFilter:
         except OSError:
             return set()
 
-    async def _load_aislist(self):
-        path = self.aislist_file
-        fresh = path.exists() and time.time() - path.stat().st_mtime < 86400
-        if not fresh and time.time() - self._aislist_try > 3600:
-            self._aislist_try = time.time()
+    def _aislist_due(self):
+        state, now = self.aislist_state, time.time()
+        if not self.aislist_file.exists():
+            return now - state.get("tentativa", 0) > 60
+        if state.get("erro"):
+            return now - state.get("tentativa", 0) > AISLIST_RETRY
+        return now - state.get("conferida", 0) > max(1, self.settings["aislist_horas"]) * 3600
+
+    async def update_aislist(self, force=False):
+        """Downloads the list when it's time, and only if it has changed (304 otherwise)"""
+        async with self._aislist_lock:
+            if not force and not (self.settings["usar_aislist"] and self._aislist_due()):
+                return
+            state = self.aislist_state
+            state["tentativa"] = time.time()
+            known = state.get("etag") if self.aislist_file.exists() else None
             try:
-                timeout = aiohttp.ClientTimeout(total=60)
-                async with self.session.get(AISLIST, timeout=timeout) as response:
-                    response.raise_for_status()
-                    text = await response.text()
-                if len(CHANNEL_ID.findall(text)) > 1000:
-                    path.write_text(text, encoding="utf-8")
-                    self.aislist = set()
-            except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as error:
-                self.logger.warning("Não consegui atualizar a AiSList: %s", error)
-        if not self.aislist and path.exists():
-            self.aislist = self._ids(path)
+                async with self.session.get(
+                    AISLIST,
+                    timeout=aiohttp.ClientTimeout(total=60),
+                    headers={"If-None-Match": known} if known else {},
+                ) as response:
+                    if response.status != 304:
+                        response.raise_for_status()
+                        text = await response.text()
+                        channels = set(CHANNEL_ID.findall(text))
+                        if len(channels) < 1000:
+                            raise ValueError("a lista veio vazia ou incompleta")
+                        write_atomic(self.aislist_file, text, self.dir)
+                        published = re.search(r"^! Last Modified: (\S+)", text, re.MULTILINE)
+                        if channels != self.aislist:
+                            state["mudou"] = time.time()
+                            self.generation += 1
+                        self.aislist = channels
+                        state["canais"] = len(channels)
+                        state["publicada"] = published.group(1) if published else ""
+                        state["etag"] = response.headers.get("ETag", "")
+                state["conferida"], state["erro"] = time.time(), ""
+                self.logger.info("AiSList conferida: %s canais", state.get("canais"))
+            except (aiohttp.ClientError, asyncio.TimeoutError, OSError, ValueError) as error:
+                state["erro"] = str(error) or type(error).__name__
+                self.logger.warning("Não consegui atualizar a AiSList: %s", state["erro"])
+            write_atomic(self.aislist_state_file, json.dumps(state, ensure_ascii=False), self.dir)
+
+    async def aislist_loop(self):
+        """Keeps the list up to date even when nobody is watching"""
+        while True:
+            try:
+                # Created by the control panel ("Atualizar agora")
+                force = self.aislist_request.exists()
+                await self.update_aislist(force)
+                if force:
+                    self.aislist_request.unlink(missing_ok=True)
+            except Exception:
+                self.logger.exception("Could not update AiSList")
+            await asyncio.sleep(3)
+
+    async def _load_aislist(self):
+        if not self.aislist_file.exists():
+            await self.update_aislist()
+        if not self.aislist and self.aislist_file.exists():
+            self.aislist = self._ids(self.aislist_file)
 
     async def _info(self, video_id):
         async with self._lock:

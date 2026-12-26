@@ -145,12 +145,30 @@ class DeviceListener:
         if video_id:
             self.filter_task = asyncio.create_task(self.filter_video(video_id))
 
-    async def filter_video(self, video_id):
+    def recheck(self):
+        """The settings or the lists changed: the video being played is judged again"""
+        video_id = self.lounge_controller.current_video_id
+        if (
+            self.lounge_controller.connected()
+            and self.verdict
+            and self.verdict.info.video_id == video_id
+            and self.filter_task.done()
+            and not self.action  # Already being replaced or ended
+        ):
+            self.filter_task = asyncio.create_task(self.filter_video(video_id, self.verdict))
+
+    async def filter_video(self, video_id, previous=None):
         try:
             verdict = await self.content_filter.check(video_id)
-            self.content_filter.record(verdict, self.name)
+            if previous and not verdict.info.channel_id:
+                return  # No data this time: keep what is known
+            # A new check only goes to the history if the outcome is another one
+            if not previous or verdict.blocked != previous.blocked:
+                self.content_filter.record(verdict, self.name)
             self.verdict = verdict
             self.notify("")
+            if previous == verdict and not self.content_filter.should_skip(verdict):
+                return
             mode = (
                 ""
                 if self.content_filter.should_skip(verdict) or not verdict.blocked
@@ -305,6 +323,8 @@ async def main_async(config, debug, http_tracing):
         tasks.append(loop.create_task(device.loop()))
         tasks.append(loop.create_task(device.refresh_auth_loop()))
     tasks.append(loop.create_task(status_loop(content_filter, devices, status_changed)))
+    tasks.append(loop.create_task(content_filter.aislist_loop()))
+    tasks.append(loop.create_task(settings_loop(content_filter, devices)))
     signal(SIGTERM, handle_signal)
     signal(SIGINT, handle_signal)
     try:
@@ -335,6 +355,20 @@ async def status_loop(content_filter, devices, changed):
             await asyncio.wait_for(changed.wait(), 14)
         except asyncio.TimeoutError:
             pass
+
+
+async def settings_loop(content_filter, devices):
+    generation = content_filter.generation
+    while True:
+        await asyncio.sleep(3)
+        try:
+            content_filter.reload()
+            if content_filter.generation != generation:
+                generation = content_filter.generation
+                for device in devices:
+                    device.recheck()
+        except Exception:
+            content_filter.logger.exception("Could not apply the new settings")
 
 
 def main(config, debug, http_tracing):

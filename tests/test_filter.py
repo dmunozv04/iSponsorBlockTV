@@ -244,6 +244,87 @@ class FilterTest(unittest.IsolatedAsyncioTestCase):
         controller.connected = lambda: False
         self.assertIsNone(device.status()["agora"])
 
+    async def test_aislist_updates(self):
+        text = "! Last Modified: 2026-12-25\n" + "\n".join(f"UC{i:022d}" for i in range(1500))
+        requests, answers = [], [(200, text), (304, ""), (200, "oops"), (304, "")]
+
+        class Response:
+            headers = {"ETag": '"abc"'}
+
+            def __init__(self, status, body):
+                self.status, self.body = status, body
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_):
+                pass
+
+            def raise_for_status(self):
+                pass
+
+            async def text(self):
+                return self.body
+
+        def get(url, timeout, headers):
+            requests.append(headers)
+            return Response(*answers[len(requests) - 1])
+
+        self.filter.session = SimpleNamespace(get=get)
+        state = self.filter.aislist_state
+        await self.filter.update_aislist()
+        self.assertEqual(
+            (state["canais"], state["publicada"], state["erro"]), (1500, "2026-12-25", "")
+        )
+        await self.filter.update_aislist()  # Not yet
+        self.assertEqual(len(requests), 1)
+        state["conferida"] -= 7 * 3600
+        await self.filter.update_aislist()
+        self.assertEqual(requests, [{}, {"If-None-Match": '"abc"'}])
+        await self.filter.update_aislist(force=True)  # Bad answer: the previous list stays
+        self.assertIn("incompleta", state["erro"])
+        self.assertEqual(len(self.filter.aislist), 1500)
+        await self.filter.update_aislist()  # Waits before trying again
+        self.assertEqual(len(requests), 3)
+        self.filter.aislist_request.touch()
+        task = asyncio.create_task(self.filter.aislist_loop())
+        await asyncio.sleep(0.05)
+        task.cancel()
+        self.assertFalse(self.filter.aislist_request.exists())
+        saved = json.loads(self.filter.aislist_state_file.read_text())
+        self.assertEqual((saved["erro"], len(requests)), ("", 4))
+
+    async def test_new_settings_apply_to_the_current_video(self):
+        async def feed(channel_id):
+            return date.today().isoformat(), [], ["Rotina"]
+
+        async def info(video_id):
+            return VideoInfo(video_id, "Clipe", CHANNELS["a"], "Canal", subscribers=112_000)
+
+        self.filter._feed, self.filter._info = feed, info
+        device, _ = await self.play("medium")
+        device.lounge_controller.connected = lambda: True
+
+        async def change(**settings):
+            self.filter.settings_file.write_text(json.dumps(settings))
+            self.filter.reload()
+            device.recheck()
+            await device.filter_task
+
+        self.assertIn("canal grande não pontua", device.verdict.points)
+        await change(canal_grande=1_000_000)
+        self.assertIn("(+1)", device.verdict.points)
+        self.assertEqual(device.lounge_controller.calls, [])
+        self.assertEqual(len(self.filter.history_file.read_text().splitlines()), 1)
+        await change(canal_grande=1_000_000, pontos_para_pular=1, modo="observar")
+        self.assertEqual(device.lounge_controller.calls, [])
+        await change(canal_grande=1_000_000, pontos_para_pular=1)
+        self.assertEqual(device.lounge_controller.calls[0], "pause")
+        self.assertEqual(len(self.filter.history_file.read_text().splitlines()), 2)
+        calls = list(device.lounge_controller.calls)
+        await change(canal_grande=1_000_000, pontos_para_pular=2)
+        self.assertEqual(device.lounge_controller.calls, calls)  # It has already left the video
+
     async def test_status_loop_reacts_to_changes(self):
         device, _ = await self.play("normal")
         device.lounge_controller.connected = lambda: False
