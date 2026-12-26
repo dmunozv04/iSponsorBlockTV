@@ -42,7 +42,17 @@ DEFAULTS = {
     ],
     "pontos_para_pular": 3,
     "poucos_inscritos": 10000,
+    "canal_grande": 100000,
     "canal_novo_dias": 365,
+    "pesos": {
+        "poucos_inscritos": 1,
+        "canal_novo": 1,
+        "titulo_tipico": 1,
+        "titulos_recentes": 2,
+        "roteiro_copiado": 2,
+        "um_selo": 2,
+        "varios_selos": 3,
+    },
     "titulos_suspeitos_regex": [
         r"^e se (a|o|os|as|um|uma|voc[eê]|seu|sua|ningu[eé]m|todo|cada)\b",
         r"\bness[ae] (cidade|mundo)\b",
@@ -150,6 +160,7 @@ class ContentFilter:
         try:
             loaded = json.loads(self.settings_file.read_text(encoding="utf-8"))
             settings = {**DEFAULTS, **loaded}
+            settings["pesos"] = {**DEFAULTS["pesos"], **settings["pesos"]}
             rules = [re.compile(r, re.IGNORECASE) for r in settings["titulos_regex"]]
             suspect = [re.compile(r, re.IGNORECASE) for r in settings["titulos_suspeitos_regex"]]
             self.settings, self.title_rules, self.suspect_rules = settings, rules, suspect
@@ -242,40 +253,47 @@ class ContentFilter:
         """Weak signals added up, only for channels that aren't big. Returns (points, text)"""
         if not info.channel_id or info.subscribers is None:
             return 0, "número de inscritos não disponível, não pontua"
-        if info.subscribers >= 100_000:
+        if info.subscribers >= self.settings["canal_grande"]:
             return 0, f"{info.subscribers} inscritos, canal grande não pontua"
-        points, facts = 0, [f"{info.subscribers} inscritos"]
-        points += info.subscribers < self.settings["poucos_inscritos"]
+        weights = self.settings["pesos"]
+        points, facts = 0, []
+
+        def add(name, fact):
+            nonlocal points
+            points += weights[name]
+            facts.append(f"{fact} (+{weights[name]})" if weights[name] else fact)
+
+        if info.subscribers < self.settings["poucos_inscritos"]:
+            add("poucos_inscritos", f"{info.subscribers} inscritos")
+        else:
+            facts.append(f"{info.subscribers} inscritos")
         if self._is_typical(info.title):
-            points += 1
-            facts.append("título típico")
+            add("titulo_tipico", "título típico")
         try:
             profile = await self._profile(info.channel_id)
         except (aiohttp.ClientError, asyncio.TimeoutError, ET.ParseError) as error:
             self.logger.warning("Sem perfil do canal %s: %s", info.channel, error)
             return points, ", ".join(facts)
         if profile["criado"]:
-            facts.append(f"criado em {profile['criado']}")
             age = (date.today() - date.fromisoformat(profile["criado"])).days
-            points += age < self.settings["canal_novo_dias"]
+            if age < self.settings["canal_novo_dias"]:
+                add("canal_novo", f"criado em {profile['criado']}")
+            else:
+                facts.append(f"criado em {profile['criado']}")
         titles = profile["titulos"]
         typical = sum(map(self._is_typical, titles))
         if typical >= 4 and typical / len(titles) >= 0.4:
-            points += 2
-            facts.append(f"{typical} de {len(titles)} títulos recentes são típicos")
-        copies = [
-            title
+            add("titulos_recentes", f"{typical} de {len(titles)} títulos recentes são típicos")
+        if any(
+            same_story(info.title, title)
             for channel_id, other in self.profiles.items()
             if channel_id != info.channel_id
             for title in other.get("titulos", [])
-            if same_story(info.title, title)
-        ]
-        if copies:
-            points += 2
-            facts.append("título quase igual ao de outro canal")
+        ):
+            add("roteiro_copiado", "título quase igual ao de outro canal")
         if profile["selos"]:
-            points += 2 if profile["selos"] == 1 else 3
-            facts.append(f"selo em {profile['selos']} dos 4 vídeos recentes")
+            name = "um_selo" if profile["selos"] == 1 else "varios_selos"
+            add(name, f"selo em {profile['selos']} dos 4 vídeos recentes")
         return points, ", ".join(facts)
 
     def _is_typical(self, title):
@@ -357,7 +375,7 @@ class ContentFilter:
 
     def write_status(self, devices):
         """Heartbeat for the control panel: {"quando": epoch, "tvs": [...]}"""
-        status = {"quando": time.time(), "tvs": devices}
+        status = {"quando": time.time(), "tvs": devices, "pesos": self.settings["pesos"]}
         write_atomic(self.dir / "estado.json", json.dumps(status, ensure_ascii=False), self.dir)
 
     def should_skip(self, verdict):

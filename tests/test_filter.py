@@ -169,6 +169,22 @@ class FilterTest(unittest.IsolatedAsyncioTestCase):
             total, _ = await self.filter._suspicion(info)
             self.assertEqual(total >= 3, blocked, (subs, title, created, recent))
 
+    async def test_custom_criteria(self):
+        async def feed(channel_id):
+            return "2015-01-01", [], ["Rotina"]
+
+        self.filter._feed = feed
+        info = VideoInfo("x", "E se você sumisse?", "UC" + "k" * 22, "c", subscribers=150_000)
+        self.assertEqual((await self.filter._suspicion(info))[0], 0)
+        self.filter.settings_file.write_text(
+            json.dumps({"canal_grande": 200000, "pesos": {"titulo_tipico": 5}})
+        )
+        self.filter.reload()
+        points, facts = await self.filter._suspicion(info)
+        self.assertEqual(points, 5)
+        self.assertIn("título típico (+5)", facts)
+        self.assertEqual(self.filter.settings["pesos"]["varios_selos"], 3)
+
     async def test_copied_stories(self):
         async def feed(channel_id):
             return "2020-02-01", [], ["Outro", titles[channel_id]]

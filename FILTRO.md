@@ -38,10 +38,12 @@ São relidos sozinhos, sem reiniciar.
 
 - `ativo`: `false` desliga o filtro. Ele vale para a TV toda, não só para um perfil.
 - `modo`: `pular` ou `observar` (só registra).
-- `pontos_para_pular`: soma de indícios para pular vídeo sem selo; `0` desativa. Só vale para
-  canais com menos de 100 mil inscritos: poucos inscritos (1), canal novo (1), título típico (1),
-  vários títulos recentes típicos (2), título quase igual ao de outro canal já visto (2),
-  selo em um vídeo recente (2) ou em mais de um (3).
+- `pontos_para_pular`: soma de indícios para pular vídeo sem selo; `0` desativa.
+- `pesos`: pontos de cada indício. `poucos_inscritos` (menos que o valor de `poucos_inscritos`),
+  `canal_novo` (criado há menos de `canal_novo_dias`), `titulo_tipico`, `titulos_recentes` (vários
+  títulos típicos), `roteiro_copiado` (título quase igual ao de outro canal), `um_selo` e
+  `varios_selos` (selo nos 4 vídeos mais recentes). `0` ignora o indício.
+- `canal_grande`: a partir desse número de inscritos, o canal nunca pontua.
 - `selos_para_bloquear_canal`: vídeos com selo até o canal inteiro ser pulado; `0` desativa.
 - `max_pulos_seguidos`: pulos em 2 minutos antes de só encerrar o vídeo, sem tocar outro.
 - `versao_cliente_youtube`: atualize se todos os vídeos aparecerem como "sem dados".
