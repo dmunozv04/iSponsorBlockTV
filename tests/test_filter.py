@@ -153,6 +153,7 @@ class FilterTest(unittest.IsolatedAsyncioTestCase):
     async def test_replacement_varies(self):
         ids = ["UC" + c * 22 for c in "ghijk"]
         self.filter.allowed_file.write_text("\n".join(ids))
+        self.filter.reload()
 
         async def feed(channel_id):
             return "2020-01-01", [f"{channel_id[2]}{n}" for n in range(3)], []
