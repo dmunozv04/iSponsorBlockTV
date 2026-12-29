@@ -61,7 +61,10 @@ class YtLoungeApi(pyytlounge.YtLoungeApi):
         self.api_helper = api_helper
         self.volume_state = {}
         self._mute_lock = asyncio.Lock()
-        self._reset_ad_volume()
+        self._fade = []
+        self._volume_before_ad = None
+        self._muted_before_ad = None
+        self._restored_until = 0
         self.playback_speed = 1.0
         self.subscribe_task = None
         self.subscribe_task_watchdog = None
@@ -255,27 +258,25 @@ class YtLoungeApi(pyytlounge.YtLoungeApi):
         await super()._process_event(event_type, args)
 
     def _reset_ad_volume(self):
-        self._fade = []
+        self._fade.clear()
         self._volume_before_ad = None
         self._muted_before_ad = None
         self._restored_until = 0
 
-    def _update_volume(self, data) -> bool:
-        value = data.get("volume") if isinstance(data, dict) else None
-        if (
-            not isinstance(value, str)
-            or len(value) > 3
-            or not value.isdecimal()
-            or int(value) > 100
-            or data.get("muted") not in ("true", "false")
-        ):
-            self._fade.clear()
-            self._volume_before_ad = None
-            return False
+    @staticmethod
+    def _valid_volume(data) -> bool:
+        return (
+            isinstance(data, dict)
+            and isinstance(data.get("volume"), str)
+            and len(data["volume"]) <= 3
+            and data["volume"].isdecimal()
+            and int(data["volume"]) <= 100
+            and data.get("muted") in ("true", "false")
+        )
 
+    def _track_fade(self, data):
         previous = self.volume_state
-        self.volume_state = data
-        level = int(value)
+        level = int(data["volume"])
         before = int(previous.get("volume", 0))
         # Pushback ads fade out in rapid one- or two-point steps. A single
         # change to zero can be intentional and must not trigger a restore.
@@ -286,11 +287,19 @@ class YtLoungeApi(pyytlounge.YtLoungeApi):
         elif level != before or data["muted"] == "true":
             self._fade.clear()
 
+    def _update_volume(self, data) -> bool:
+        if not self._valid_volume(data):
+            self._fade.clear()
+            self._volume_before_ad = None
+            return False
+
+        self._track_fade(data)
+        self.volume_state = data
         if self._muted_before_ad and data["muted"] == "false":
             self._muted_before_ad = None
-        if level and self._volume_before_ad:
+        if int(data["volume"]) and self._volume_before_ad:
             # A TV can briefly echo the original level before acknowledging mute.
-            if data["muted"] == "true" or value != self._volume_before_ad[1]:
+            if data["muted"] == "true" or data["volume"] != self._volume_before_ad[1]:
                 self._volume_before_ad = None
         return True
 
@@ -319,44 +328,48 @@ class YtLoungeApi(pyytlounge.YtLoungeApi):
             if self._muted_before_ad:
                 return
 
-            now = asyncio.get_running_loop().time()
-            volume = state.get("volume", 100)
-            new_fade = False
+            # A later report may replace this state while the command is in flight.
             if mute:
-                if (
-                    volume == "0"
-                    and len(self._fade) >= 4
-                    and now - self._fade[0][0] <= VOLUME_FADE_SECONDS
-                ):
-                    new_fade = True
-                    self._volume_before_ad = (now, self._fade[0][1])
-                self._fade.clear()
-                self._restored_until = 0
-            elif now < self._restored_until:
-                # The skip, ad end and playback events can all arrive during fade-in.
-                return
-            elif (
-                self._volume_before_ad and now - self._volume_before_ad[0] <= VOLUME_RESTORE_TIMEOUT
-            ):
-                volume = self._volume_before_ad[1]
+                await self._mute_for_ad(state)
+            else:
+                await self._unmute_after_ad(state)
 
-            # YouTube wants the volume when unmuting, so we send it
-            sent = False
-            try:
-                sent = await self._command("setVolume", {"volume": volume, "muted": mute_str})
-            finally:
-                if new_fade and not sent:
-                    self._volume_before_ad = None
-            if not sent:
-                return
-            # A later volume report may have replaced this state while sending.
-            state["muted"] = mute_str
-            if not mute:
-                if self._volume_before_ad and volume == self._volume_before_ad[1]:
-                    state["volume"] = volume
-                    self._restored_until = asyncio.get_running_loop().time() + VOLUME_FADE_SECONDS
+    async def _mute_for_ad(self, state):
+        now = asyncio.get_running_loop().time()
+        volume = state.get("volume", 100)
+        new_fade = (
+            volume == "0" and len(self._fade) >= 4 and now - self._fade[0][0] <= VOLUME_FADE_SECONDS
+        )
+        if new_fade:
+            self._volume_before_ad = (now, self._fade[0][1])
+        self._fade.clear()
+        self._restored_until = 0
+        sent = False
+        try:
+            sent = await self._command("setVolume", {"volume": volume, "muted": "true"})
+        finally:
+            if new_fade and not sent:
                 self._volume_before_ad = None
-                self._muted_before_ad = None
+        if sent:
+            state["muted"] = "true"
+
+    async def _unmute_after_ad(self, state):
+        now = asyncio.get_running_loop().time()
+        if now < self._restored_until:
+            # The skip, ad end and playback events can all arrive during fade-in.
+            return
+        volume = state.get("volume", 100)
+        if self._volume_before_ad and now - self._volume_before_ad[0] <= VOLUME_RESTORE_TIMEOUT:
+            volume = self._volume_before_ad[1]
+
+        if not await self._command("setVolume", {"volume": volume, "muted": "false"}):
+            return
+        state["muted"] = "false"
+        if self._volume_before_ad and volume == self._volume_before_ad[1]:
+            state["volume"] = volume
+            self._restored_until = asyncio.get_running_loop().time() + VOLUME_FADE_SECONDS
+        self._volume_before_ad = None
+        self._muted_before_ad = None
 
     async def play_video(self, video_id: str) -> bool:
         return await self._command("setPlaylist", {"videoId": video_id})
