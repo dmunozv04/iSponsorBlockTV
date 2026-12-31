@@ -18,6 +18,8 @@ from .constants import youtube_client_blacklist
 
 create_task = asyncio.create_task
 
+_TOAST_DEVICE_ID_PREFIX = "iSponsorBlockTV-toast-"
+
 
 class PlaybackState:
     def __init__(self):
@@ -91,6 +93,11 @@ class YtLoungeApi(pyytlounge.YtLoungeApi):
             self.auto_play = config.auto_play
         self._command_mutex = asyncio.Lock()
         self._command_message_offset = 1
+        self._last_devices: list[dict[str, Any]] | None = None
+
+    def _connection_lost(self):
+        super()._connection_lost()
+        self._last_devices = None
 
     def _looks_like_ad_duration(self, duration: Any) -> bool:
         try:
@@ -362,8 +369,7 @@ class YtLoungeApi(pyytlounge.YtLoungeApi):
                 self.logger.info("Ad can be skipped, skipping")
                 create_task(self._skip_ad_and_unmute())
             elif self.skip_ads and data["isSkippable"] == "false":
-                # Connecting the toast remote can repeat adPlaying for the same ad.
-                # Keep the current countdown instead of starting another connection.
+                # Repeated adPlaying events for the same ad share one countdown.
                 if self._last_video_id and (
                     self._ad_dance_task is None or self._ad_dance_task.done()
                 ):
@@ -389,6 +395,7 @@ class YtLoungeApi(pyytlounge.YtLoungeApi):
                         self._sid = None
                         self._gsession = None  # Force disconnect
                         return
+            self._last_devices = devices
 
         elif event_type == "onSubtitlesTrackChanged":
             if self.shorts_disconnected:
@@ -415,75 +422,46 @@ class YtLoungeApi(pyytlounge.YtLoungeApi):
         await self._command("setVolume", {"volume": volume})
 
     async def send_toast(self, message: str) -> bool:
-        """Show a connection toast with the message as a temporary remote's name.
+        """Send a device-list update on the current Lounge session.
 
-        YouTube controls the toast title and duration. The temporary remote
-        advertises ndt to suppress its disconnect toast and omits dsdtr to
-        avoid last-remote-disconnected behavior. The main session stays intact.
+        The temporary remote's name becomes the device-connected notice subtitle.
+        YouTube controls whether the notice appears, its title, and its duration.
         """
         if not self.connected():
             raise NotConnectedException("Not connected")
-        session = self._required_session
-        url = f"{api_base}/bc/bind"
-        body = {
-            "id": hashlib.md5(
-                f"iSponsorBlockTV-toast{self.auth.screen_id or ''}".encode()
-            ).hexdigest(),
-            "name": message,
-            "device": "REMOTE_CONTROL",
-            "mdx-version": "3",
-            "TYPE": "xmlhttp",
-            "theme": "cl",
-            "sessionSource": "MDX_SESSION_SOURCE_UNKNOWN",
-            "RID": "1",
-            "CVER": "1",
-            # ndt suppresses the disconnect toast while allowing the connection toast.
-            "capabilities": "que,atp,vsp,ndt",
-            "ui": "true",
-            "app": "ytios-phone-20.15.1",
-            "pairing_type": "manual",
-            "VER": "8",
-            "loungeIdToken": self.auth.lounge_id_token,
-        }
-        sid = gsession = last_event_id = None
-        try:
-            async with session.post(url=url, data=body) as response:
-                response.raise_for_status()
-                text = await response.text()
-            # Keep the temporary session's events out of the main controller.
-            async for events in self._parse_event_chunks(as_aiter(text.splitlines())):
-                for event_id, (event_type, *args) in events:
-                    last_event_id = event_id
-                    if event_type == "c":
-                        sid = args[0]
-                    elif event_type == "S":
-                        gsession = args[0]
-            return sid is not None and gsession is not None
-        finally:
-            if sid is not None:
-                params = {
-                    **self._common_connection_parameters(),
+        session = (self._sid, self._gsession)
+        async with self._command_mutex:
+            if session != (self._sid, self._gsession) or self._last_devices is None:
+                return False
+
+            # Use the latest list and drop any previous toast remotes it may echo.
+            devices = [
+                device
+                for device in self._last_devices
+                if not str(device.get("id", "")).startswith(_TOAST_DEVICE_ID_PREFIX)
+            ]
+            fake_id = f"{_TOAST_DEVICE_ID_PREFIX}{uuid4().hex[:12]}"
+            devices.append(
+                {
+                    "id": fake_id,
                     "name": message,
-                    "SID": sid,
-                    "AID": last_event_id,
-                    "gsessionid": gsession,
-                    "CVER": "1",
-                    "RID": "2",
-                    "auth_failure_option": "send_error",
+                    "type": "REMOTE_CONTROL",
+                    "capabilities": "que,atp,vsp,ndt,mvp",
+                    "theme": "cl",
+                    "app": "ytios-phone-20.15.1",
+                    "clientName": "ios",
+                    "experiments": "",
                 }
-                async with session.post(
-                    url=url,
-                    data={
-                        "ui": "true",
-                        "TYPE": "terminate",
-                        "clientDisconnectReason": (
-                            "MDX_SESSION_DISCONNECT_REASON_DISCONNECTED_BY_USER"
-                        ),
-                    },
-                    params=params,
-                ) as response:
-                    response.raise_for_status()
-                    await response.text()
+            )
+            return await self._command_unlocked(
+                "loungeStatus",
+                {
+                    "devices": json.dumps(devices),
+                    "connectionEventDetails": json.dumps(
+                        {"ui": "true", "deviceId": fake_id, "hasInitialPlayback": "false"}
+                    ),
+                },
+            )
 
     async def mute(self, mute: bool, override: bool = False) -> None:
         """
@@ -562,44 +540,53 @@ class YtLoungeApi(pyytlounge.YtLoungeApi):
     ) -> bool:
         return await self._commands([(command, command_parameters)])
 
-    async def _commands(
-        self, commands: list[tuple[str, dict[str, Any] | None]]
-    ) -> bool:
+    async def _commands(self, commands: list[tuple[str, dict[str, Any] | None]]) -> bool:
         """Send ordered commands, counting requests and command messages separately."""
         if not commands:
             raise ValueError("At least one command is required")
         async with self._command_mutex:
-            if not self.connected():
-                raise NotConnectedException("Not connected")
+            return await self._send_commands_unlocked(commands)
 
-            command_body: dict[str, Any] = {
-                "count": len(commands),
-                "ofs": self._command_message_offset,
-            }
-            for index, (command, parameters) in enumerate(commands):
-                command_body[f"req{index}__sc"] = command
-                for name, value in (parameters or {}).items():
-                    command_body[f"req{index}_{name}"] = value
+    async def _command_unlocked(
+        self, command: str, command_parameters: dict[str, Any] | None = None
+    ) -> bool:
+        """Send one command while the caller holds the command mutex."""
+        return await self._send_commands_unlocked([(command, command_parameters)])
 
-            self._command_message_offset += len(commands)
-            # RID counts HTTP requests; ofs counts the messages inside them.
-            self._command_offset += 1
-            params = {
-                **self._common_connection_parameters(),
-                "RID": self._command_offset,
-            }
-            async with self._required_session.post(
-                url=f"{api_base}/bc/bind", data=command_body, params=params
-            ) as response:
-                try:
-                    response_text = await response.text()
-                    if not self._handle_session_result(response.status, response_text):
-                        return False
-                    response.raise_for_status()
-                    return True
-                except Exception:
-                    self._logger.exception("Command failed")
-                    raise
+    async def _send_commands_unlocked(
+        self, commands: list[tuple[str, dict[str, Any] | None]]
+    ) -> bool:
+        if not self.connected():
+            raise NotConnectedException("Not connected")
+
+        command_body: dict[str, Any] = {
+            "count": len(commands),
+            "ofs": self._command_message_offset,
+        }
+        for index, (command, parameters) in enumerate(commands):
+            command_body[f"req{index}__sc"] = command
+            for name, value in (parameters or {}).items():
+                command_body[f"req{index}_{name}"] = value
+
+        self._command_message_offset += len(commands)
+        # RID counts HTTP requests; ofs counts the messages inside them.
+        self._command_offset += 1
+        params = {
+            **self._common_connection_parameters(),
+            "RID": self._command_offset,
+        }
+        async with self._required_session.post(
+            url=f"{api_base}/bc/bind", data=command_body, params=params
+        ) as response:
+            try:
+                response_text = await response.text()
+                if not self._handle_session_result(response.status, response_text):
+                    return False
+                response.raise_for_status()
+                return True
+            except Exception:
+                self._logger.exception("Command failed")
+                raise
 
     async def change_web_session(self, web_session: ClientSession):
         if self.session is not None:
@@ -624,6 +611,7 @@ class YtLoungeApi(pyytlounge.YtLoungeApi):
     async def connect(self) -> bool:
         """Attempt to connect using the previously set tokens"""
         self._pending_seek = None
+        self._last_devices = None
         if not self.linked():
             raise NotLinkedException("Not linked")
 
