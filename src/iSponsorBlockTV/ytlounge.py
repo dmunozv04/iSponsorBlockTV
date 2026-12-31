@@ -85,7 +85,7 @@ class YtLoungeApi(pyytlounge.YtLoungeApi):
         self._last_content_duration = 0.0
         self._last_playback_position = 0.0
         self._last_content_playback_speed = 1.0
-        self._last_playback_info_time = time.time()
+        self._last_playback_info_time = time.monotonic()
         self._has_content_playback_info = False
         if config:
             self.mute_ads = config.mute_ads
@@ -119,7 +119,7 @@ class YtLoungeApi(pyytlounge.YtLoungeApi):
         if not self._ad_active and event.state is State.Playing:
             self._last_playback_position = event.current_time
             self._last_content_playback_speed = self.playback_speed
-            self._last_playback_info_time = time.time()
+            self._last_playback_info_time = time.monotonic()
             self._has_content_playback_info = True
             if event.duration > 0:
                 self._last_content_duration = event.duration
@@ -150,7 +150,7 @@ class YtLoungeApi(pyytlounge.YtLoungeApi):
         ):
             self._last_playback_position = event.current_time
             self._last_content_playback_speed = self.playback_speed
-            self._last_playback_info_time = time.time()
+            self._last_playback_info_time = time.monotonic()
             self._has_content_playback_info = True
             if event.duration is not None and event.duration > 0:
                 self._last_content_duration = event.duration
@@ -182,28 +182,30 @@ class YtLoungeApi(pyytlounge.YtLoungeApi):
         )
         await self._command("seekTo", {"newTime": position})
 
-    def _position_before_ad(self) -> float:
+    def _position_before_ad(self, ad_started_at: float) -> float:
         """Estimate the content position when the ad started."""
         if not self._has_content_playback_info:
             return 0.0
-        elapsed = time.time() - self._last_playback_info_time - self.offset
+        elapsed = ad_started_at - self._last_playback_info_time
         return max(
             0.0,
-            self._last_playback_position
-            + elapsed * self._last_content_playback_speed,
+            self._last_playback_position + elapsed * self._last_content_playback_speed,
         )
 
     async def _replay_video_after_ad(
-        self, video_id: str, position: float, wait_time: float
+        self, video_id: str, position: float, wait_time: float, *, reported_at: float
     ) -> None:
+        # Count task scheduling and the pause request against the original timeout.
+        deadline = reported_at + wait_time
         toast_task = None
         try:
             await self.pause()
-            if wait_time > 0:
+            remaining = deadline - time.monotonic() - self.offset
+            if remaining > 0:
                 toast_task = create_task(
-                    self.send_toast(f"Ad will be skipped in {math.ceil(wait_time)} seconds")
+                    self.send_toast(f"Ad will be skipped in {math.ceil(remaining)} seconds")
                 )
-            await asyncio.sleep(wait_time)
+                await asyncio.sleep(remaining)
             self.logger.info(
                 "Replaying non-skippable ad content %s from %.2f seconds",
                 video_id,
@@ -281,6 +283,7 @@ class YtLoungeApi(pyytlounge.YtLoungeApi):
     # Process a lounge subscription event
     # skipcq: PY-R1000
     async def _process_event(self, event_type: str, args: list[Any]):
+        reported_at = time.monotonic()
         self.logger.debug(f"process_event({event_type}, {args})")
         # Update last event time for the watchdog
         self.last_event_time = asyncio.get_running_loop().time()
@@ -373,12 +376,14 @@ class YtLoungeApi(pyytlounge.YtLoungeApi):
                 if self._last_video_id and (
                     self._ad_dance_task is None or self._ad_dance_task.done()
                 ):
+                    ad_time = float(data["currentTime"])
                     self.logger.info("Ad cannot be skipped, pausing and scheduling ad dance")
                     self._ad_dance_task = create_task(
                         self._replay_video_after_ad(
                             self._last_video_id,
-                            self._position_before_ad(),
-                            max(0.0, 5.0 - float(data["currentTime"]) - self.offset),
+                            self._position_before_ad(reported_at - ad_time),
+                            5.0 - ad_time,
+                            reported_at=reported_at,
                         )
                     )
             elif self.mute_ads and self._ad_is_skippable:
