@@ -53,6 +53,38 @@ during setup.
 The device can also be manually added to iSponsorBlockTV with a YouTube TV code.
 This code can be found in the settings page of your YouTube TV application.
 
+## Configuration
+
+The easiest way to create `config.json` is the built-in setup, but you can also
+write it by hand and place it in the data directory (`/app/data` in Docker). Start
+from [config.json.template](config.json.template).
+
+| Key                    | Default             | Description |
+|:-----------------------|:--------------------|:------------|
+| `devices`              | `[]`                | Devices to connect to. At least one is required, see below. |
+| `skip_categories`      | `["sponsor"]`       | Segment categories to skip: `sponsor`, `selfpromo`, `intro`, `outro`, `music_offtopic`, `interaction`, `exclusive_access`, `preview`, `filler`, `hook`. |
+| `skip_count_tracking`  | `true`              | Tell SponsorBlock when a segment is skipped, so its skip count goes up. |
+| `mute_ads`             | `false`             | Mute YouTube ads. |
+| `skip_ads`             | `false`             | Press "Skip Ad" as soon as it's available. |
+| `minimum_skip_length`  | `1`                 | Only skip segments longer than this, in seconds. |
+| `auto_play`            | `true`              | Whether autoplay is enabled on the device. |
+| `join_name`            | `"iSponsorBlockTV"` | Name used when connecting to the device. |
+| `apikey`               | `""`                | YouTube Data API v3 key. Only needed for `channel_whitelist`. |
+| `channel_whitelist`    | `[]`                | Channels where nothing is skipped, each with an `id` and a `name`. |
+| `use_proxy`            | `false`             | Use the proxy set in environment variables such as `HTTPS_PROXY` (aiohttp's [`trust_env`](https://docs.aiohttp.org/en/stable/client_reference.html)). |
+| `sponsorblock_api_url` | `"https://sponsor.ajay.app/api/"` | SponsorBlock server to use. |
+
+Each entry in `devices` has:
+
+- `screen_id`: identifies the device. You only get it by pairing, so run the
+  setup once (on any computer) and copy it from the generated file.
+- `name`: a name of your choice.
+- `offset`: how much earlier to skip, in milliseconds. Use it if skips happen
+  too late. Defaults to `0`.
+
+Remove the example `channel_whitelist` entry from the template if you don't use it:
+iSponsorBlockTV won't start with a whitelist and no `apikey`.
+
 ## Libraries used
 
 - [pyytlounge](https://github.com/FabioGNR/pyytlounge) Used to interact with the
