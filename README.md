@@ -53,6 +53,44 @@ during setup.
 The device can also be manually added to iSponsorBlockTV with a YouTube TV code.
 This code can be found in the settings page of your YouTube TV application.
 
+## Configuration
+
+The easiest way to create `config.json` is the built-in setup, but you can
+also write it by hand and place it in the data directory (`/app/data` in
+Docker). Start from [config.json.template](config.json.template).
+
+- `devices`: devices to connect to. At least one is required, see below.
+- `skip_categories`: segment categories to skip: `sponsor`, `selfpromo`,
+  `intro`, `outro`, `music_offtopic`, `interaction`, `exclusive_access`,
+  `preview`, `filler`, `hook`. Defaults to `["sponsor"]`.
+- `skip_count_tracking`: tell SponsorBlock when a segment is skipped, so its
+  skip count goes up. Defaults to `true`.
+- `mute_ads`: mute YouTube ads. Defaults to `false`.
+- `skip_ads`: press "Skip Ad" as soon as it's available. Defaults to `false`.
+- `minimum_skip_length`: only skip segments longer than this, in seconds.
+  Defaults to `1`.
+- `auto_play`: whether autoplay is enabled on the device. Defaults to `true`.
+- `join_name`: name used when connecting to the device. Defaults to
+  `"iSponsorBlockTV"`.
+- `apikey`: YouTube Data API v3 key. Only needed for `channel_whitelist`.
+- `channel_whitelist`: channels where nothing is skipped, each with an `id`
+  and a `name`.
+- `use_proxy`: use the proxy set in environment variables such as `HTTPS_PROXY`.
+  Defaults to `false`.
+- `sponsorblock_api_url`: SponsorBlock server to use. Defaults to
+  `"https://sponsor.ajay.app/api/"`.
+
+Each entry in `devices` has:
+
+- `screen_id`: identifies the device. You only get it by pairing, so run the
+  setup once (on any computer) and copy it from the generated file.
+- `name`: a name of your choice.
+- `offset`: how much earlier to skip, in milliseconds. Use it if skips happen
+  too late. Defaults to `0`.
+
+Remove the example `channel_whitelist` entry from the template if you don't
+use it: iSponsorBlockTV won't start with a whitelist and no `apikey`.
+
 ## Libraries used
 
 - [pyytlounge](https://github.com/FabioGNR/pyytlounge) Used to interact with the
