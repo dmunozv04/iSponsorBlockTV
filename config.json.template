@@ -10,6 +10,7 @@
         "sponsor"
     ],
     "skip_count_tracking": true,
+    "respect_full_video_labels": true,
     "mute_ads": true,
     "skip_ads": true,
     "minimum_skip_length": 1,
