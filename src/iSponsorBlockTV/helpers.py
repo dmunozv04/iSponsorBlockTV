@@ -48,6 +48,7 @@ class Config:
         self.skip_categories = None  # None = absent from config; [] = explicitly empty
         self.channel_whitelist = []
         self.skip_count_tracking = True
+        self.respect_full_video_labels = True
         self.mute_ads = False
         self.skip_ads = False
         self.minimum_skip_length = 1

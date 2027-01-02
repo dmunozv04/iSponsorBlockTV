@@ -909,6 +909,34 @@ class SkipCountTrackingManager(Vertical):
         self.config.skip_count_tracking = event.checkbox.value
 
 
+class FullVideoLabelManager(Vertical):
+    """Manager for full-video sponsor labels."""
+
+    def __init__(self, config, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self.config = config
+
+    def compose(self) -> ComposeResult:
+        yield Label("Full video sponsor labels", classes="title")
+        yield Label(
+            (
+                "Skip no segments when SponsorBlock marks the entire video as a"
+                " Sponsor or Exclusive Access video."
+            ),
+            classes="subtitle",
+            id="respect-full-video-labels-subtitle",
+        )
+        yield Checkbox(
+            value=getattr(self.config, "respect_full_video_labels", True),
+            id="respect-full-video-labels-switch",
+            label="Respect full video sponsor labels",
+        )
+
+    @on(Checkbox.Changed, "#respect-full-video-labels-switch")
+    def changed_respect_full_video_labels(self, event: Checkbox.Changed):
+        self.config.respect_full_video_labels = event.checkbox.value
+
+
 class AdSkipMuteManager(Vertical):
     """Manager for ad skip/mute, allows to enable/disable ad skip/mute."""
 
@@ -1127,6 +1155,9 @@ class ISponsorBlockTVSetup(App):
             )
             yield SkipCountTrackingManager(
                 config=self.config, id="count-segments-manager", classes="container"
+            )
+            yield FullVideoLabelManager(
+                config=self.config, id="full-video-label-manager", classes="container"
             )
             yield AdSkipMuteManager(
                 config=self.config, id="ad-skip-mute-manager", classes="container"

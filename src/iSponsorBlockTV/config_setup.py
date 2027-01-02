@@ -34,6 +34,10 @@ REPORT_SKIPPED_SEGMENTS_PROMPT = (
     "Do you want to report skipped segments to sponsorblock. Only the segment"
     " UUID will be sent? (Y/n) "
 )
+RESPECT_FULL_VIDEO_LABELS_PROMPT = (
+    "Do you want to respect full video sponsor labels (skip no segments when the"
+    " entire video is marked as sponsor or exclusive access)? (Y/n) "
+)
 MUTE_ADS_PROMPT = "Do you want to mute native YouTube ads automatically? (y/N) "
 SKIP_ADS_PROMPT = "Do you want to skip native YouTube ads automatically? (y/N) "
 AUTOPLAY_PROMPT = "Do you want to enable autoplay? (Y/n) "
@@ -199,6 +203,9 @@ def main(config, debug: bool) -> None:
 
     choice = get_yn_input(REPORT_SKIPPED_SEGMENTS_PROMPT)
     config.skip_count_tracking = choice != "n"
+
+    choice = get_yn_input(RESPECT_FULL_VIDEO_LABELS_PROMPT)
+    config.respect_full_video_labels = choice != "n"
 
     choice = get_yn_input(MUTE_ADS_PROMPT)
     config.mute_ads = choice == "y"

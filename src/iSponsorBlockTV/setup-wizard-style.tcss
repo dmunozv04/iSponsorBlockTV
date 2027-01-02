@@ -263,6 +263,11 @@ Element > .element-remove {
     margin: 1;
 }
 
+/* Full video sponsor labels */
+#respect-full-video-labels-switch{
+    margin: 1;
+}
+
 /* Channel Whitelist */
 
 #channel-whitelist-manager {

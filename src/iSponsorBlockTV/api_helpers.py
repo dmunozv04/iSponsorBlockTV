@@ -3,7 +3,7 @@ from hashlib import sha256
 from asyncio import FIRST_COMPLETED, Task, create_task, wait
 from typing import AsyncIterator, Collection, TypeVar
 
-from aiohttp import ClientSession
+from aiohttp import ClientError, ClientSession
 from cache import AsyncLRU
 from pyytlounge.wrapper import api_base
 
@@ -62,6 +62,7 @@ class ApiHelper:
         self.num_devices = len(config.devices)
         self.minimum_skip_length = config.minimum_skip_length
         self.sponsorblock_api_url = config.sponsorblock_api_url
+        self.respect_full_video_labels = getattr(config, "respect_full_video_labels", True)
 
     @staticmethod
     def _normalize_pairing_code(pairing_code):
@@ -187,6 +188,10 @@ class ApiHelper:
         vid_id_hashed = sha256(vid_id.encode("utf-8")).hexdigest()[
             :4
         ]  # Hashes video id and gets the first 4 characters
+        if self.respect_full_video_labels and await self.is_full_video_sponsor(
+            vid_id, vid_id_hashed
+        ):
+            return [], True
         params = {
             "category": self.skip_categories,
             "actionType": constants.SponsorBlock_actiontype,
@@ -208,6 +213,33 @@ class ApiHelper:
                 response_json = i
                 break
         return self.process_segments(response_json, self.minimum_skip_length)
+
+    async def is_full_video_sponsor(self, vid_id, vid_id_hashed):
+        """Return True if the SponsorBlock video label marks this video as sponsor-only."""
+        url = self.sponsorblock_api_url + "videoLabels/" + vid_id_hashed
+        headers = {"Accept": "application/json"}
+        try:
+            async with self.web_session.get(url, headers=headers) as response:
+                if response.status != 200:
+                    return False
+                labels = await response.json()
+        except (ClientError, TimeoutError, ValueError, TypeError):
+            return False
+        if not isinstance(labels, list):
+            return False
+        for entry in labels:
+            if not isinstance(entry, dict) or str(entry.get("videoID")) != str(vid_id):
+                continue
+            segments = entry.get("segments")
+            if not isinstance(segments, list):
+                continue
+            for segment in segments:
+                if isinstance(segment, dict) and segment.get("category") in (
+                    "sponsor",
+                    "exclusive_access",
+                ):
+                    return True
+        return False
 
     @staticmethod
     def process_segments(response, minimum_skip_length):
